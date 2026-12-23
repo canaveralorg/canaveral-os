@@ -310,6 +310,36 @@ test('OS lab publishes both slot artifacts even beside a stale memory image', t 
   }
 });
 
+test('only the single staged kernel is omitted from the root slot', t => {
+  const { dir, write } = fixture(t);
+  const definition = write('tree/mkosi.repart/10-root-a.conf', '[Partition]\nCopyFiles=/\n');
+  const hook = fileURLToPath(new URL('../../lab/omit-root-kernel.sh', import.meta.url));
+  const run = () => spawnSync('sh', [hook], { encoding: 'utf8',
+    env: { BUILDROOT: join(dir, 'build root'), SRCDIR: join(dir, 'tree') } });
+  const original = readFileSync(definition, 'utf8');
+  const modules = 'build root/usr/lib/modules/';
+  assert.notEqual(run().status, 0);
+  const unsafe = write(modules + 'bad version/vmlinuz');
+  assert.notEqual(run().status, 0);
+  rmSync(unsafe);
+  const image = write(modules + '6.12.122+deb13-arm64/vmlinuz', 'kernel');
+  const extra = write(modules + '6.12.122+deb13-amd64/vmlinuz');
+  assert.notEqual(run().status, 0);
+  rmSync(extra);
+  const link = join(dir, modules, '6.12.122+deb13-amd64/vmlinuz');
+  rmSync(image);
+  symlinkSync(write('kernel outside modules', 'kernel'), link);
+  assert.notEqual(run().status, 0);
+  rmSync(link);
+  assert.equal(readFileSync(definition, 'utf8'), original);
+  write(modules + '6.12.122+deb13-arm64/vmlinuz', 'kernel');
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(image, 'utf8'), 'kernel');
+  assert.equal(readFileSync(definition, 'utf8'),
+    original + '\nExcludeFilesTarget=/usr/lib/modules/6.12.122+deb13-arm64/vmlinuz\n');
+});
+
 test('native labs agree on the kernel, serial console, boot firmware and update partition', t => {
   const { dir, write } = fixture(t);
   const src = fileURLToPath(new URL('../../', import.meta.url));
@@ -332,6 +362,15 @@ test('native labs agree on the kernel, serial console, boot firmware and update 
     assert.ok(readFileSync(join(work, 'build-args'), 'utf8').split('\n').includes('--architecture=' + arch));
     const staged = name => readFileSync(join(work, 'tree', name), 'utf8');
     assert.doesNotMatch(staged('mkosi.conf'), /linux-image-|^Architecture=|console=/m);
+    const patterns = [...staged('mkosi.conf').matchAll(/^KernelModulesInitrdInclude=(.+)$/gm)].map(m => m[1]);
+    assert.ok(patterns.includes('default'));
+    for (const module of ['drivers/virtio/virtio_pci.ko', 'drivers/block/virtio_blk.ko',
+      'drivers/scsi/virtio_scsi.ko', 'drivers/ata/ahci.ko', 'drivers/nvme/host/nvme.ko',
+      'drivers/usb/storage/usb-storage.ko', 'fs/erofs/erofs.ko', 'fs/ext4/ext4.ko']) {
+      assert.ok(patterns.some(pattern => new RegExp(pattern).test(module)), module);
+    }
+    assert.match(staged('mkosi.conf'), /^KernelModulesInitrdExclude=\.\*$/m);
+    assert.ok(statSync(join(work, 'tree/mkosi.finalize.d/50-omit-kernel')).mode & 0o111);
     const config = staged('mkosi.conf.d/10-' + arch + '.conf');
     assert.ok(config.includes('[Match]\nArchitecture=' + arch + '\n'));
     assert.ok(config.includes('Packages=linux-image-' + deb + '\n'));
@@ -368,7 +407,7 @@ test('the A/B trial stages one release daemon in all three images and keeps the 
   const os = join(dir, 'os source');
   const work = join(dir, 'lab work');
   const core = join(dir, 'core source');
-  for (const name of ['lab/build.sh', 'lab/lib.sh', 'mkosi.conf', 'mkosi.extra/usr/lib/canaveral-os/health',
+  for (const name of ['lab/build.sh', 'lab/lib.sh', 'lab/omit-root-kernel.sh', 'mkosi.conf', 'mkosi.extra/usr/lib/canaveral-os/health',
     'mkosi.profiles/dev/mkosi.extra/usr/lib/sysusers.d/canaveral-core.conf']) {
     write('os source/' + name, readFileSync(new URL('../../' + name, import.meta.url)));
   }
