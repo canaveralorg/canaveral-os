@@ -1,5 +1,5 @@
 #!/bin/sh
-# Canaveral OS dev loop, run inside the lab VM (or any arm64 Debian 13 host with
+# Canaveral OS dev loop, run inside the lab VM (or an arm64 or x86-64 Debian 13 host with
 # systemd-nspawn, mkosi and a C compiler). It builds canaverald and the canaveral
 # CLI from the core checkout at /core and runs them in the OS dev image, booted as
 # a systemd-nspawn container.
