@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -225,4 +225,111 @@ test('rejects size growth, changed entry types or links, missing entries, and wr
     'Missing root path: /etc', 'Unlisted initrd path: bin/sh', 'Missing initrd path: conf',
   ]);
   assert.throws(() => validateImage(report, { ...policy, rootAllowlist: [] }), /reviewed allowlists/);
+});
+
+test('the A/B trial stages one release daemon in all three images and keeps the plain baseline', t => {
+  const { dir, write } = fixture(t);
+  const os = join(dir, 'os source');
+  const work = join(dir, 'lab work');
+  const core = join(dir, 'core source');
+  for (const name of ['lab/build.sh', 'mkosi.conf', 'mkosi.extra/usr/lib/canaveral-os/health',
+    'mkosi.profiles/dev/mkosi.extra/usr/lib/sysusers.d/canaveral-core.conf']) {
+    write('os source/' + name, readFileSync(new URL('../../' + name, import.meta.url)));
+  }
+  write('core source/Cargo.lock');
+  const unit = write('core source/src/apps/daemon/install/fixtures/canaveral-core.service',
+    '[Service]\nUser=canaveral-core\n');
+  // No Rust toolchain, mkosi, VM or host service is invoked by this fixture.
+  write('lab work/cargo/bin/rustup', '#!/bin/sh\nexit 1\n', 0o755);
+  write('lab work/cargo/bin/cargo', [
+    '#!/bin/sh', 'set -eu',
+    'test "$PWD" = "$CANAVERAL_CORE_SRC"',
+    'test "$*" = "build --locked --release --target-dir $CANAVERAL_OS_WORK/target -p canaverald --bin canaverald"',
+    'mkdir -p "$CANAVERAL_OS_WORK/target/release"',
+    'echo daemon >> "$CANAVERAL_OS_WORK/target/release/canaverald"',
+    'chmod +x "$CANAVERAL_OS_WORK/target/release/canaverald"',
+  ].join('\n'), 0o755);
+  write('bin/mkosi', [
+    '#!/bin/sh', 'set -eu',
+    'for arg do case "$arg" in --output-dir=*) out=${arg#*=} ;; --extra-tree=*)',
+    '  test -f "${arg#*=}/usr/lib/canaveral-os/break-health"; touch "$out/broken" ;; esac; done',
+    'cp -R mkosi.extra "$out/staged"',
+  ].join('\n'), 0o755);
+  write('os source/lab/scenario.sh', 'echo "trial $CANAVERAL_OS_WORK ${CANAVERAL_OS_DAEMON:-plain}"\n');
+  const run = (...args) => spawnSync('sh', [fileURLToPath(new URL('../../lab/dev.sh', import.meta.url)), 'vm', ...args], {
+    encoding: 'utf8', env: { PATH: join(dir, 'bin') + ':' + process.env.PATH,
+      CANAVERAL_CORE_SRC: core, CANAVERAL_OS_WORK: work, CANAVERAL_OS_SRC: os },
+  });
+
+  assert.equal(run('--unknown').status, 2);
+  const plain = run();
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(plain.stdout, 'trial ' + work + ' plain\n');
+  const trial = run('--with-core');
+  assert.equal(trial.status, 0, trial.stderr);
+  assert.equal(trial.stdout, 'trial ' + work + '/with-core ' + work + '/target/release/canaverald\n');
+  for (const version of ['1', '2', '3']) {
+    const baseline = join(work, 'releases', version, 'staged');
+    const release = join(work, 'with-core/releases', version);
+    const tree = join(release, 'staged');
+    const daemon = 'usr/lib/canaveral-core/canaverald';
+    const units = 'usr/lib/systemd/system';
+    assert.equal(existsSync(join(baseline, daemon)), false);
+    assert.equal(existsSync(join(baseline, units, 'canaveral-health.service.d/core.conf')), false);
+    assert.equal(existsSync(join(release, 'broken')), version === '3');
+    assert.equal(readFileSync(join(tree, daemon), 'utf8'), 'daemon\n');
+    assert.ok(statSync(join(tree, daemon)).mode & 0o111);
+    assert.equal(existsSync(join(tree, 'usr/lib/canaveral-core/canaveral')), false);
+    assert.deepEqual(readFileSync(join(tree, units, 'canaveral-core.service')), readFileSync(unit));
+    assert.match(readFileSync(join(tree, units, 'canaveral-health.service.d/core.conf'), 'utf8'),
+      /^Environment=CANAVERAL_HEALTH_CORE=1$/m);
+    assert.match(readFileSync(join(tree, 'usr/lib/sysusers.d/canaveral-core.conf'), 'utf8'), /^u canaveral-core /m);
+    assert.ok(JSON.parse(readFileSync(join(tree, 'etc/canaveral-core/config.json'))).node_name);
+  }
+  rmSync(unit);
+  const missing = run('--with-core');
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /matching installer unit/);
+  assert.equal(missing.stdout, '');
+});
+
+test('the daemon trial cannot pass on a plain OS success after install, update or rollback', () => {
+  const steps = fileURLToPath(new URL('../../lab/steps.sh', import.meta.url));
+  const result = spawnSync('sh', ['-ec', [
+    '. "$1"', 'node=fixture', 'node_wait() { printf "%s\\n" "$2"; }', 'run() { return 0; }',
+    'booted 1 0', 'CANAVERAL_OS_DAEMON=/fixture/canaverald',
+    'booted 1 0', 'booted 2 100', 'booted 2 200',
+  ].join('\n'), 'sh', steps], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'), ['canaveral-health: OK release 1',
+    ...[1, 2, 2].map(n => 'canaveral-health: OK release ' + n + ' with canaverald')]);
+});
+
+test('the core probe requires both a live daemon and a running state store', t => {
+  const { dir, write } = fixture(t);
+  const probe = readFileSync(new URL('../../mkosi.extra/usr/lib/canaveral-os/health', import.meta.url), 'utf8')
+    .replace('. /usr/lib/os-release', 'IMAGE_VERSION=2')
+    .replaceAll('>/dev/console', '>&1')
+    .replace('/usr/lib/canaveral-os/break-health', './break-health');
+  write('health', probe);
+  write('findmnt', [
+    '#!/bin/sh', 'case "$*" in *OPTIONS*) echo ro ;; *"/var") echo canaveral-var ;; *) echo canaveral_2 ;; esac',
+  ].join('\n'), 0o755);
+  write('seq', '#!/bin/sh\necho 1\n', 0o755);
+  write('sleep', '#!/bin/sh\nexit 0\n', 0o755);
+  write('systemd-run', [
+    '#!/bin/sh', 'set -eu',
+    'test "$*" = "--quiet --wait --pipe --collect --uid=canaveral-core /usr/lib/canaveral-core/canaverald --output json status --local --system"',
+    'echo "$STATUS"',
+  ].join('\n'), 0o755);
+  for (const [daemonRunning, raftRunning] of [[true, true], [false, true], [true, false]]) {
+    const status = JSON.stringify({ daemonRunning, raftRunning });
+    const check = spawnSync('sh', ['health'], { cwd: dir, encoding: 'utf8',
+      env: { CANAVERAL_HEALTH_CORE: '1', PATH: dir + ':' + process.env.PATH, STATUS: status } });
+    const healthy = daemonRunning && raftRunning;
+    assert.equal(check.status, healthy ? 0 : 1, check.stderr);
+    assert.equal(check.stdout, healthy
+      ? 'canaveral-health: OK release 2 with canaverald\n'
+      : 'canaveral-health: FAIL: canaverald is not running\n');
+  }
 });

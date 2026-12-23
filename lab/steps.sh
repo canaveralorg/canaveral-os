@@ -31,7 +31,10 @@ $2"
 # Wait for release VERSION to pass its probe after byte OFFSET, then for the shell.
 # It turns the echo off: a busy console prints it late, in the middle of output.
 booted() {
-  node_wait "$node" "canaveral-health: OK release $1" "$2" 900 || die "release $1 did not pass its probe"
+  # A plain OS success must not pass a trial that requested a running core.
+  probe="canaveral-health: OK release $1"
+  if [ -n "${CANAVERAL_OS_DAEMON:-}" ]; then probe="$probe with canaverald"; fi
+  node_wait "$node" "$probe" "$2" 900 || die "release $1 did not pass its probe"
   booted_end=$(( $(date +%s) + 120 ))
   until run "stty -echo" 10 >/dev/null 2>&1; do
     [ "$(date +%s)" -lt "$booted_end" ] || die "no shell on release $1"

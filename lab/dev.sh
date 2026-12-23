@@ -15,6 +15,7 @@
 #   dev.sh logs [N]         canaverald's journal
 #   dev.sh down             stop the container
 #   dev.sh reset            stop the container and delete canaverald's dev state
+#   dev.sh vm [--with-core] run the A/B boot trial with or without canaverald
 set -eu
 src=${CANAVERAL_OS_SRC:-$(cd "$(dirname "$0")/.." && pwd -P)}
 core=${CANAVERAL_CORE_SRC:-/core}
@@ -61,7 +62,7 @@ stop() {
 
 # Cargo reads the pinned toolchain from the read-only core checkout and
 # writes only to the lab disk.
-build() {
+toolchain() {
   if [ ! -f "$core/Cargo.lock" ]; then
     echo "Set CANAVERAL_CORE_SRC to a Canaveral core checkout." >&2
     return 2
@@ -73,10 +74,35 @@ build() {
     sh "$work/rustup.sh" -y --profile minimal --default-toolchain none --no-modify-path
     rm "$work/rustup.sh"
   fi
+}
+
+build() {
+  toolchain
   (cd "$core" && "$CARGO_HOME/bin/cargo" build --locked --target-dir "$work/target" \
     -p canaverald --bin canaverald -p canaveral-cli --bin canaveral)
   sudo install -d -m 0755 "$bin"
   sudo install -m 0755 "$work/target/debug/canaverald" "$work/target/debug/canaveral" "$bin/"
+}
+
+vm() {
+  unset CANAVERAL_OS_DAEMON
+  if [ "$#" -ne 0 ]; then
+    if [ "$#" -ne 1 ] || [ "$1" != --with-core ]; then
+      echo "usage: dev vm [--with-core]" >&2
+      return 2
+    fi
+    toolchain
+    # Pin all three releases to the same daemon. Keep the unmodified OS images
+    # available for the size comparison, even after a failed build or boot.
+    (cd "$core" && "$CARGO_HOME/bin/cargo" build --locked --release \
+      --target-dir "$work/target" -p canaverald --bin canaverald)
+    export CANAVERAL_OS_DAEMON="$work/target/release/canaverald"
+    export CANAVERAL_OS_WORK="$work/with-core"
+    export CANAVERAL_OS_RELEASES="$CANAVERAL_OS_WORK/releases"
+  fi
+  for v in 1 2; do sh "$src/lab/build.sh" "$v" >/dev/null; done
+  sh "$src/lab/build.sh" 3 --broken >/dev/null
+  sh "$src/lab/scenario.sh"
 }
 
 image() {
@@ -133,6 +159,7 @@ cli() {
 }
 
 case "${1:-}" in
+vm) shift; vm "$@" ;;
 build) build ;;
 image) stop; image ;;
 up) up ;;
@@ -153,5 +180,5 @@ sh) shift; in_machine "$@" ;;
 logs) in_machine journalctl -u canaverald-dev.service --no-pager -n "${2:-100}" ;;
 down) stop ;;
 reset) stop; sudo rm -rf -- "$state" "$operator" ;;
-*) sed -n '2,17p' "$0" >&2; exit 2 ;;
+*) sed -n '2,18p' "$0" >&2; exit 2 ;;
 esac
