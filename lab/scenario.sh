@@ -17,8 +17,7 @@ trap 'exit 130' INT TERM
 
 node_stop "$node"; mirror_stop
 rm -rf "$dir" "$work/mirror"; mkdir -p "$dir"
-cp --sparse=always "$releases/1/canaveral_1.raw" "$dir/disk.raw"
-cp /usr/share/AAVMF/AAVMF_VARS.fd "$dir/vars.fd"
+node_install "$node"
 mirror_start
 
 step "1. install and boot release 1"
@@ -34,7 +33,7 @@ run "echo node-state-survives > /var/lib/canaveral-marker" >/dev/null || die "ca
 
 step "2. update to release 2"
 # With a version 9 root slot image too, only the UKI's name keeps version 9 out.
-decoy canaveral-ram_9.efi canaveral_9.root-arm64.raw
+decoy canaveral-ram_9.efi "canaveral_9.root-$lab_arch.raw"
 publish 2
 update
 out=$(run "ls /efi/EFI/Linux")

@@ -4,7 +4,7 @@ ProtectVersion=%A
 [Source]
 Type=url-file
 Path=http://10.0.2.2:8080/
-MatchPattern=canaveral_@v.root-arm64.raw
+MatchPattern=canaveral_@v.root-%a.raw
 
 [Target]
 Type=partition

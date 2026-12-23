@@ -227,12 +227,65 @@ test('rejects size growth, changed entry types or links, missing entries, and wr
   assert.throws(() => validateImage(report, { ...policy, rootAllowlist: [] }), /reviewed allowlists/);
 });
 
+test('native labs agree on the kernel, serial console, boot firmware and update partition', t => {
+  const { dir, write } = fixture(t);
+  const src = fileURLToPath(new URL('../../', import.meta.url));
+  write('bin/uname', '#!/bin/sh\ntest "$1" = -m || exit 1\necho "$HOST_CPU"\n', 0o755);
+  write('bin/mkosi', '#!/bin/sh\nprintf "%s\\n" "$@" > "$CANAVERAL_OS_WORK/build-args"\n', 0o755);
+  for (const qemu of ['qemu-system-aarch64', 'qemu-system-x86_64']) {
+    write('bin/' + qemu, '#!/bin/sh\nprintf "%s\\n" "${0##*/}" "$@"\n', 0o755);
+  }
+  const run = (cpu, ...args) => spawnSync('sh', args, {
+    encoding: 'utf8', env: { PATH: join(dir, 'bin') + ':' + process.env.PATH, HOST_CPU: cpu,
+      CANAVERAL_OS_SRC: src, CANAVERAL_OS_WORK: join(dir, cpu) },
+  });
+  for (const [cpu, arch, deb, serial, machine, firmware, vars] of [
+    ['aarch64', 'arm64', 'arm64', 'ttyAMA0', 'virt', 'AAVMF/AAVMF_CODE.no-secboot.fd', 'AAVMF/AAVMF_VARS.fd'],
+    ['x86_64', 'x86-64', 'amd64', 'ttyS0', 'q35', 'OVMF/OVMF_CODE_4M.fd', 'OVMF/OVMF_VARS_4M.fd'],
+  ]) {
+    const work = join(dir, cpu);
+    const build = run(cpu, join(src, 'lab/build.sh'), '2');
+    assert.equal(build.status, 0, build.stderr);
+    assert.ok(readFileSync(join(work, 'build-args'), 'utf8').split('\n').includes('--architecture=' + arch));
+    const staged = name => readFileSync(join(work, 'tree', name), 'utf8');
+    assert.doesNotMatch(staged('mkosi.conf'), /linux-image-|^Architecture=|console=/m);
+    const config = staged('mkosi.conf.d/10-' + arch + '.conf');
+    assert.ok(config.includes('[Match]\nArchitecture=' + arch + '\n'));
+    assert.ok(config.includes('Packages=linux-image-' + deb + '\n'));
+    assert.ok(config.includes('console=' + serial + ' '));
+    assert.ok(staged('mkosi.extra/usr/lib/sysupdate.d/10-root.transfer')
+      .includes('MatchPattern=canaveral_@v.root-%a.raw'));
+    write(cpu + '/releases/2/canaveral_2.efi', 'uki');
+    const root = 'canaveral_2.root-' + arch + '.raw';
+    write(cpu + '/releases/2/' + root, arch);
+    const result = run(cpu, '-ec', [
+      '. "$CANAVERAL_OS_SRC/lab/lib.sh"',
+      '(cp() { echo "$*"; }; node_install trial)',
+      'node_start trial',
+      'publish 2',
+    ].join('\n'));
+    assert.equal(result.status, 0, result.stderr);
+    const args = result.stdout.trim().split('\n');
+    assert.equal(args[0], '--sparse=always ' + join(work, 'releases/1/canaveral_1.raw') + ' ' + join(work, 'nodes/trial/disk.raw'));
+    assert.equal(args[1], '/usr/share/' + vars + ' ' + join(work, 'nodes/trial/vars.fd'));
+    assert.deepEqual(args.slice(2, 7), ['qemu-system-' + cpu, '-machine', machine, '-accel', 'kvm']);
+    assert.ok(args.includes('if=pflash,format=raw,readonly=on,file=/usr/share/' + firmware));
+    assert.ok(args.includes('if=pflash,format=raw,file=' + join(work, 'nodes/trial/vars.fd')));
+    assert.equal(readFileSync(join(work, 'mirror', root), 'utf8'), arch);
+    assert.ok(readFileSync(join(work, 'mirror/SHA256SUMS'), 'utf8').includes(root));
+  }
+  const old = write('other/releases/2/old', 'stored release');
+  const unknown = run('other', join(src, 'lab/build.sh'), '2');
+  assert.equal(unknown.status, 2, unknown.stderr);
+  assert.equal(readFileSync(old, 'utf8'), 'stored release');
+});
+
 test('the A/B trial stages one release daemon in all three images and keeps the plain baseline', t => {
   const { dir, write } = fixture(t);
   const os = join(dir, 'os source');
   const work = join(dir, 'lab work');
   const core = join(dir, 'core source');
-  for (const name of ['lab/build.sh', 'mkosi.conf', 'mkosi.extra/usr/lib/canaveral-os/health',
+  for (const name of ['lab/build.sh', 'lab/lib.sh', 'mkosi.conf', 'mkosi.extra/usr/lib/canaveral-os/health',
     'mkosi.profiles/dev/mkosi.extra/usr/lib/sysusers.d/canaveral-core.conf']) {
     write('os source/' + name, readFileSync(new URL('../../' + name, import.meta.url)));
   }

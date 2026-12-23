@@ -6,15 +6,42 @@ work=${CANAVERAL_OS_WORK:-$HOME/canaveral-os}
 mirror_port=${CANAVERAL_OS_MIRROR_PORT:-8080}
 releases=${CANAVERAL_OS_RELEASES:-$work/releases}
 
+# KVM runs a native guest. mkosi and repart use the systemd architecture
+# names, also expanded by sysupdate's %a on the installed guest.
+case $(uname -m) in
+  aarch64|arm64)
+    lab_arch=arm64
+    lab_qemu=qemu-system-aarch64
+    lab_machine=virt
+    lab_code=/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd
+    lab_vars=/usr/share/AAVMF/AAVMF_VARS.fd
+    ;;
+  x86_64)
+    lab_arch=x86-64
+    lab_qemu=qemu-system-x86_64
+    lab_machine=q35
+    lab_code=/usr/share/OVMF/OVMF_CODE_4M.fd
+    lab_vars=/usr/share/OVMF/OVMF_VARS_4M.fd
+    ;;
+  *) echo "The OS lab needs an arm64 or x86-64 host" >&2; exit 2 ;;
+esac
+
 valid_name() { case $1 in ''|*[!A-Za-z0-9-]*) return 1 ;; esac; }
 node_dir() { valid_name "$1" || { echo "invalid node name: $1" >&2; return 1; }; echo "$work/nodes/$1"; }
+
+# Give the guest its own persistent firmware variables for all trial boots.
+node_install() {
+  _d=$(node_dir "$1") || return 1
+  cp --sparse=always "$releases/1/canaveral_1.raw" "$_d/disk.raw" || return 1
+  cp "$lab_vars" "$_d/vars.fd"
+}
 
 # Boot node NAME under QEMU/KVM with the serial console on a Unix socket
 # (commands) and a log file (output).
 node_start() {
   _d=$(node_dir "$1") || return 1
-  qemu-system-aarch64 -machine virt -accel kvm -cpu host -smp 2 -m 2048 \
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd \
+  "$lab_qemu" -machine "$lab_machine" -accel kvm -cpu host -smp 2 -m 2048 \
+    -drive "if=pflash,format=raw,readonly=on,file=$lab_code" \
     -drive if=pflash,format=raw,file="$_d/vars.fd" \
     -drive "if=virtio,format=raw,file=$_d/disk.raw" -nic user,model=virtio-net-pci \
     -chardev "socket,id=s0,path=$_d/serial.sock,server=on,wait=off,logfile=$_d/serial.log" \
@@ -60,7 +87,7 @@ node_wait() {
 publish() {
   valid_name "$1" || { echo "invalid version: $1" >&2; return 1; }
   mkdir -p "$work/mirror"
-  cp "$releases/$1/canaveral_$1.efi" "$releases/$1/canaveral_$1.root-arm64.raw" "$work/mirror/" || return 1
+  cp "$releases/$1/canaveral_$1.efi" "$releases/$1/canaveral_$1.root-$lab_arch.raw" "$work/mirror/" || return 1
   (cd "$work/mirror" && sha256sum canaveral* > SHA256SUMS)
 }
 

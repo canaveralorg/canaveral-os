@@ -8,7 +8,7 @@ case $version in ''|*[!A-Za-z0-9-]*) echo "invalid version: $version" >&2; exit 
 broken=${2:-}
 src=${CANAVERAL_OS_SRC:-$(cd "$(dirname "$0")/.." && pwd -P)}
 [ -f "$src/mkosi.conf" ] || { echo "Canaveral OS source has no mkosi.conf: $src" >&2; exit 2; }
-work=${CANAVERAL_OS_WORK:-$HOME/canaveral-os}
+. "$src/lab/lib.sh"
 out=$work/releases/$version
 daemon=${CANAVERAL_OS_DAEMON:-}
 if [ -n "$daemon" ]; then
@@ -49,7 +49,7 @@ if [ "$broken" = --broken ] || [ "${CANAVERAL_OS_BROKEN:-}" = 1 ]; then
   set -- --extra-tree="$work/broken"
 fi
 cd "$work/tree"
-mkosi --image-version="$version" \
+mkosi --architecture="$lab_arch" --image-version="$version" \
   --package-cache-dir="$work/cache/packages" \
   --cache-dir="$work/cache" \
   --output-dir="$out" \
