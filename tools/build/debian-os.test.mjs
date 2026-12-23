@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -225,6 +225,64 @@ test('rejects size growth, changed entry types or links, missing entries, and wr
     'Missing root path: /etc', 'Unlisted initrd path: bin/sh', 'Missing initrd path: conf',
   ]);
   assert.throws(() => validateImage(report, { ...policy, rootAllowlist: [] }), /reviewed allowlists/);
+});
+
+test('a checked build replaces the lab release only after its split images pass', t => {
+  const { dir, write } = fixture(t);
+  const src = fileURLToPath(new URL('../../', import.meta.url));
+  const work = join(dir, 'lab work');
+  const output = join(work, 'releases/2');
+  const initrd = compress(cpio([['./init', Buffer.from('init')]]));
+  write('slot.raw', rootSlot());
+  write('tree/usr/bin/service', 'fixture', 0o755);
+  write('bin/uname', '#!/bin/sh\necho "$HOST_CPU"\n', 0o755);
+  write('bin/mkosi', [
+    '#!/bin/sh', 'set -eu',
+    'for arg do case "$arg" in --output-dir=*) out=${arg#*=} ;; --architecture=*) arch=${arg#*=} ;; esac; done',
+    'cp "$FIXTURE/slot.raw" "$out/canaveral_2.root-$arch.raw"',
+    'cp "$FIXTURE/boot.efi" "$out/canaveral_2.efi"',
+  ].join('\n'), 0o755);
+  write('bin/fsck.erofs', '#!/bin/sh\ncp -R "$FIXTURE/tree" "${1#--extract=}"\n', 0o755);
+  const run = (cpu, ...args) => spawnSync('sh', [join(src, 'lab/build.sh'), '2', ...args], {
+    encoding: 'utf8', cwd: dir, env: { PATH: join(dir, 'bin') + ':' + process.env.PATH,
+      HOST_CPU: cpu, FIXTURE: dir, CANAVERAL_OS_SRC: src, CANAVERAL_OS_WORK: work },
+  });
+  const report = () => JSON.parse(readFileSync(join(output, 'measurement.json'), 'utf8'));
+  const check = (cpu, ...args) => {
+    const result = run(cpu, ...args);
+    assert.equal(result.status, 0, result.stderr);
+  };
+  for (const [cpu, machine, architecture] of [['aarch64', 0xaa64, 'arm64'], ['x86_64', 0x8664, 'amd64']]) {
+    const boot = bootFile(machine, initrd);
+    write('boot.efi', boot);
+    check(cpu, '--measure');
+    assert.equal(report().architecture, architecture);
+    const policy = { architecture, maxCoreBytes: 12288 + boot.length, maxInitrdBytes: initrd.length,
+      maxPackBytes: {}, rootAllowlist: rootAllowlist(rootEntries(join(dir, 'tree'))), initrdAllowlist: ['init'] };
+    write('reviewed policy.json', JSON.stringify(policy));
+    check(cpu, '--policy', 'reviewed policy.json');
+    assert.equal(report().coreBytes, policy.maxCoreBytes);
+    write('lab work/releases/2/previous', 'accepted');
+    write('too small.json', JSON.stringify({ ...policy, maxCoreBytes: policy.maxCoreBytes - 1 }));
+    const oversized = run(cpu, '--policy', 'too small.json');
+    assert.equal(oversized.status, 1, oversized.stderr);
+    assert.match(oversized.stderr, /Core is .* above its .*byte limit/);
+    assert.equal(readFileSync(join(output, 'previous'), 'utf8'), 'accepted');
+    assert.deepEqual(readdirSync(join(work, 'releases')), ['2']);
+  }
+  write('tree/usr/bin/unplanned', 'extra', 0o755);
+  const extra = run('x86_64', '--policy', 'reviewed policy.json');
+  assert.equal(extra.status, 1, extra.stderr);
+  assert.match(extra.stderr, /Unlisted root path: \/usr\/bin\/unplanned/);
+  const mismatch = run('aarch64', '--measure');
+  assert.equal(mismatch.status, 1, mismatch.stderr);
+  assert.match(mismatch.stderr, /architecture does not match/);
+  for (const flags of [['--policy'], ['--policy', 'missing'], ['--measure', '--policy', 'reviewed policy.json']]) {
+    assert.equal(run('aarch64', ...flags).status, 2);
+  }
+  assert.equal(readFileSync(join(output, 'previous'), 'utf8'), 'accepted');
+  assert.equal(report().architecture, 'amd64');
+  assert.deepEqual(readdirSync(join(work, 'releases')), ['2']);
 });
 
 test('native labs agree on the kernel, serial console, boot firmware and update partition', t => {

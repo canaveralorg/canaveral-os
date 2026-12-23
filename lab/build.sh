@@ -1,15 +1,39 @@
 #!/bin/sh
 # Build one Canaveral OS release inside the lab VM.
-# Usage: build.sh VERSION [--broken]
+# Usage: build.sh VERSION [--broken] [--measure | --policy FILE]
 # Output: ~/canaveral-os/releases/VERSION/
 set -eu
-version=$1
+version=${1:-}
 case $version in ''|*[!A-Za-z0-9-]*) echo "invalid version: $version" >&2; exit 2 ;; esac
-broken=${2:-}
+shift
+broken=${CANAVERAL_OS_BROKEN:-}
+if [ "${1:-}" = --broken ]; then broken=1; shift; fi
+measure=0
+policy=
+case $#:${1:-} in
+  0:) ;;
+  1:--measure) measure=1 ;;
+  2:--policy)
+    measure=1
+    case $2 in /*) policy=$2 ;; *) policy=$PWD/$2 ;; esac
+    if [ ! -f "$policy" ] || [ ! -r "$policy" ]; then
+      echo "Image policy is missing or unreadable: $policy" >&2
+      exit 2
+    fi ;;
+  *) echo "usage: build.sh VERSION [--broken] [--measure | --policy FILE]" >&2; exit 2 ;;
+esac
 src=${CANAVERAL_OS_SRC:-$(cd "$(dirname "$0")/.." && pwd -P)}
 [ -f "$src/mkosi.conf" ] || { echo "Canaveral OS source has no mkosi.conf: $src" >&2; exit 2; }
+src=$(cd "$src" && pwd -P)
 . "$src/lab/lib.sh"
-out=$work/releases/$version
+case $work in /?*) ;; *) echo "CANAVERAL_OS_WORK must be an absolute path" >&2; exit 2 ;; esac
+if [ "$measure" = 1 ]; then
+  if ! node -e 'process.exit(typeof require("node:zlib").zstdDecompressSync === "function" ? 0 : 1)' ||
+      ! command -v fsck.erofs >/dev/null || ! command -v jq >/dev/null; then
+    echo "Measuring an image requires Node.js with zstd, fsck.erofs and jq on the builder" >&2
+    exit 2
+  fi
+fi
 daemon=${CANAVERAL_OS_DAEMON:-}
 if [ -n "$daemon" ]; then
   core=${CANAVERAL_CORE_SRC:-/core}
@@ -19,8 +43,11 @@ if [ -n "$daemon" ]; then
     exit 2
   fi
 fi
-rm -rf "$out"
-mkdir -p "$work/tree" "$work/cache/packages" "$out"
+# Keep the previous lab release reachable until this build passes its checks.
+mkdir -p "$work/tree" "$work/cache/packages" "$work/releases"
+out=$(mktemp -d "$work/releases/.build-$version.XXXXXXXX")
+trap 'rm -rf "$out"' EXIT
+trap 'exit 130' INT TERM
 rsync -a --delete --exclude='/mkosi.output' --exclude='/mkosi.cache' \
   --include='/mkosi.*' --exclude='/*' "$src/" "$work/tree/"
 if [ -n "$daemon" ]; then
@@ -42,7 +69,7 @@ if [ -n "$daemon" ]; then
     '[Service]' 'Environment=CANAVERAL_HEALTH_CORE=1' > "$units/canaveral-health.service.d/core.conf"
 fi
 set --
-if [ "$broken" = --broken ] || [ "${CANAVERAL_OS_BROKEN:-}" = 1 ]; then
+if [ "$broken" = 1 ]; then
   # A deliberately bad release: identical except that its health probe fails.
   mkdir -p "$work/broken/usr/lib/canaveral-os"
   : > "$work/broken/usr/lib/canaveral-os/break-health"
@@ -54,4 +81,19 @@ mkosi --architecture="$lab_arch" --image-version="$version" \
   --cache-dir="$work/cache" \
   --output-dir="$out" \
   "$@" -f build
-ls -l "$out"
+if [ "$measure" = 1 ]; then
+  set --
+  if [ -n "$policy" ]; then set -- --policy "$policy"; fi
+  node "$src/tools/build/debian-os.mjs" measure \
+    "$out/canaveral_$version.root-$lab_arch.raw" "$out/canaveral_$version.efi" \
+    "$@" > "$out/measurement.json"
+  expected=$lab_arch
+  if [ "$lab_arch" = x86-64 ]; then expected=amd64; fi
+  jq -e --arg arch "$expected" '.architecture == $arch' "$out/measurement.json" >/dev/null ||
+    { echo "Boot image architecture does not match $lab_arch" >&2; exit 1; }
+fi
+release=$work/releases/$version
+rm -rf "$release"
+mv "$out" "$release"
+trap - EXIT
+ls -l "$release"
