@@ -11,7 +11,7 @@
 #   dev sh CMD...       run a command in the container
 #   dev logs [N]        canaverald's journal
 #   dev lab             create the lab VM, or update an existing one's packages
-#   dev vm              full lane: build releases 1-3 and run the A/B scenario
+#   dev vm [--with-core] build releases 1-3 and run the A/B scenario
 set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 lab=${CANAVERAL_OS_LAB:-canaveral-os-lab}
@@ -35,18 +35,12 @@ lab_dev() { check_lab; in_lab sh /src/lab/dev.sh "$@"; }
 
 cmd=${1:-restart}; [ $# -eq 0 ] || shift
 case $cmd in
-restart|build|os|up|down|reset|status|cli|logs|image|sh) lab_dev "$cmd" "$@" ;;
+restart|build|os|up|down|reset|status|cli|logs|image|sh|vm) lab_dev "$cmd" "$@" ;;
 lab)
   if limactl list -q 2>/dev/null | grep -qx "$lab"; then
     check_lab; "$here/lab/lab-vm.sh" provision
   else
     "$here/lab/lab-vm.sh" create
   fi ;;
-vm)
-  check_lab
-  # shellcheck disable=SC2016 # expanded by the lab VM's shell
-  in_lab sh -ec 'for v in 1 2; do sh /src/lab/build.sh $v >/dev/null; done
-    sh /src/lab/build.sh 3 --broken >/dev/null
-    sh /src/lab/scenario.sh' ;;
 *) sed -n '2,15p' "$0" >&2; exit 2 ;;
 esac
