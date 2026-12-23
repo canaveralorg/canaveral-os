@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -283,6 +284,30 @@ test('a checked build replaces the lab release only after its split images pass'
   assert.equal(readFileSync(join(output, 'previous'), 'utf8'), 'accepted');
   assert.equal(report().architecture, 'amd64');
   assert.deepEqual(readdirSync(join(work, 'releases')), ['2']);
+});
+
+test('OS lab publishes both slot artifacts even beside a stale memory image', t => {
+  const { dir, write } = fixture(t);
+  const lib = fileURLToPath(new URL('../../lab/lib.sh', import.meta.url));
+  write('bin/uname', '#!/bin/sh\ntest "$1" = -m || exit 1\necho "$HOST_CPU"\n', 0o755);
+  for (const [cpu, arch] of [['aarch64', 'arm64'], ['x86_64', 'x86-64']]) {
+    const work = join(dir, cpu);
+    const artifacts = ['canaveral_2.efi', 'canaveral_2.root-' + arch + '.raw'];
+    for (const artifact of [...artifacts, 'canaveral-ram_2.efi']) {
+      write(join(cpu, 'release input', '2', artifact), artifact);
+    }
+    const result = spawnSync('sh', ['-ec', '. "$1"; publish 2', 'os-test', lib], {
+      env: { PATH: join(dir, 'bin') + ':' + process.env.PATH, HOST_CPU: cpu,
+        CANAVERAL_OS_WORK: work, CANAVERAL_OS_RELEASES: join(work, 'release input'), LC_ALL: 'C' },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const mirror = join(work, 'mirror');
+    assert.deepEqual(readdirSync(mirror).sort(), ['SHA256SUMS', ...artifacts]);
+    const expected = artifacts.map(artifact =>
+      createHash('sha256').update(artifact).digest('hex') + '  ' + artifact + '\n').join('');
+    assert.equal(readFileSync(join(mirror, 'SHA256SUMS'), 'utf8'), expected);
+  }
 });
 
 test('native labs agree on the kernel, serial console, boot firmware and update partition', t => {
