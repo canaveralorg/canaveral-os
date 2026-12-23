@@ -116,6 +116,47 @@ test('inventories installed Debian packages, built-ins, packs, firmware and modu
   assert.equal(inventory.drivers.length, files.length + 1);
 });
 
+test('reports soft dependencies of core drivers and their helpers in the same kernel release', t => {
+  const { dir, write } = fixture(t);
+  write('var/lib/dpkg/status', packageRecord('systemd'));
+  const modules = 'usr/lib/modules/6.12';
+  const nic = 'kernel/drivers/net/ethernet/realtek/r8169.ko.xz';
+  const phy = 'kernel/drivers/net/phy/realtek.ko.xz';
+  const storage = 'kernel/fs/ext4/ext4.ko.xz';
+  const helper = 'kernel/lib/libcrc32c.ko.zst';
+  const crc = 'kernel/crypto/crc32c-generic.ko.xz';
+  const wifi = 'kernel/drivers/net/wireless/iwlwifi.ko.xz';
+  for (const file of [nic, phy, storage, helper, crc, wifi]) write(`${modules}/${file}`, 'driver');
+  write(`${modules}/modules.dep`, `${nic}:\n${storage}: ${helper}\n${helper}:\n`);
+  write(`${modules}/modules.softdep`, [
+    '# Software dependencies', 'softdep r8169 pre: realtek', 'softdep libcrc32c pre: crypto-crc32c post: extra',
+    'softdep iwlwifi pre: unrelated', 'softdep ext4 pre: crypto-crc32c',
+  ].join('\n'));
+  write(`${modules}/modules.alias`, 'alias crypto-crc32c crc32c_generic\nalias crypto-* unrelated\n');
+  write('usr/lib/modules/6.13/kernel/extra.ko', 'another kernel');
+  write('usr/lib/modules/6.13/modules.alias', 'alias extra realtek\n');
+  const { dependencyReview, softDependencyReview } = readInventory(dir);
+  assert.deepEqual(dependencyReview, [{ release: '6.12', module: storage, dependency: helper, group: 'review' }]);
+  const checksum = [{ module: crc, group: 'review' }];
+  assert.deepEqual(softDependencyReview, [
+    { release: '6.12', module: nic, request: 'realtek', providers: [{ module: phy, group: 'network' }] },
+    { release: '6.12', module: helper, request: 'crypto-crc32c', providers: checksum },
+    { release: '6.12', module: helper, request: 'extra', providers: [] },
+    { release: '6.12', module: storage, request: 'crypto-crc32c', providers: checksum },
+  ]);
+});
+
+test('refuses symlinked soft dependency or alias indexes', t => {
+  const { dir, write } = fixture(t);
+  write('var/lib/dpkg/status', packageRecord('systemd'));
+  const modules = 'usr/lib/modules/6.12';
+  const file = write(`${modules}/kernel/fs/ext4/ext4.ko`, 'driver');
+  symlinkSync(file, join(dir, modules, 'modules.softdep'));
+  assert.throws(() => readInventory(dir), /Expected a regular module index: .*modules\.softdep/);
+  symlinkSync(file, join(dir, modules, 'modules.alias'));
+  assert.throws(() => readInventory(dir), /Expected a regular module index: .*modules\.alias/);
+});
+
 test('measures filesystem blocks and both UKI components on arm64 and amd64', t => {
   const { write } = fixture(t);
   assert.deepEqual(measureErofs(write('slot.raw', rootSlot())), { slotBytes: 32768, filesystemBytes: 12288 });

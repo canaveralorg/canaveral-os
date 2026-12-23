@@ -52,6 +52,38 @@ function driverGroup(path) {
   return { group, reason };
 }
 
+const normalize = name => name.replaceAll('-', '_');
+
+function append(index, key, value) {
+  if (!index.has(key)) index.set(key, []);
+  index.get(key).push(value);
+}
+
+// A softdep can name a driver (r8169 requests realtek) or an alias
+// (ext4 requests crypto-crc32c). Resolve both against the staged kernel.
+function reviewSoftDependencies(drivers, hard, requests, aliases) {
+  if (!requests.length) return [];
+  const names = new Map();
+  const needed = new Set(hard.map(({ release, dependency }) => `${release}/${dependency}`));
+  for (const { release, module, group } of drivers) {
+    const name = normalize(module.split('/').at(-1).replace(moduleSuffix, ''));
+    append(names, `${release}/${name}`, { module, group });
+    if (group === 'core') needed.add(`${release}/${module}`);
+  }
+  const review = [];
+  for (const { release, owner, request } of requests) {
+    for (const { module } of names.get(`${release}/${normalize(owner)}`) ?? []) {
+      if (!needed.has(`${release}/${module}`)) continue;
+      // Only exact aliases and module names are known here. An empty
+      // provider list leaves the request visible for manual review.
+      const candidates = new Set([normalize(request), ...(aliases.get(`${release}/${request}`) ?? [])]);
+      const providers = [...candidates].flatMap(name => names.get(`${release}/${name}`) ?? []);
+      review.push({ release, module, request, providers });
+    }
+  }
+  return review;
+}
+
 export function rootEntries(root) {
   const entries = [];
   function walk(directory, relative) {
@@ -90,6 +122,8 @@ export function readInventory(root) {
   const firmware = [];
   const initrds = [];
   const dependencies = [];
+  const requests = [];
+  const aliases = new Map();
   for (const entry of entries) {
     const { path, type } = entry;
     if (type !== 'directory' && /^\/(?:usr\/)?lib\/firmware\//.test(path)) firmware.push(entry);
@@ -99,11 +133,25 @@ export function readInventory(root) {
     const [, release, module] = match;
     if (moduleSuffix.test(module)) {
       drivers.push({ release, module, builtIn: false, ...driverGroup(module), bytes: entry.bytes ?? null });
-    } else if (module === 'modules.builtin' || module === 'modules.dep') {
+    } else if (['modules.builtin', 'modules.dep', 'modules.softdep', 'modules.alias'].includes(module)) {
       if (type !== 'file') throw new Error(`Expected a regular module index: ${path}`);
       const lines = readFileSync(join(root, path.slice(1)), 'utf8').trim().split('\n').filter(Boolean);
       if (module === 'modules.builtin') {
         for (const builtIn of lines) drivers.push({ release, module: builtIn, builtIn: true, ...driverGroup(builtIn) });
+      } else if (module === 'modules.softdep') {
+        for (const line of lines) {
+          const [kind, owner, ...tokens] = line.split('#')[0].trim().split(/\s+/);
+          if (kind !== 'softdep' || !owner) continue;
+          for (const request of tokens) {
+            if (request !== 'pre:' && request !== 'post:') requests.push({ release, owner, request });
+          }
+        }
+      } else if (module === 'modules.alias') {
+        for (const line of lines) {
+          const [kind, alias, name] = line.trim().split(/\s+/);
+          if (kind !== 'alias' || !alias || !name) continue;
+          append(aliases, `${release}/${alias}`, normalize(name));
+        }
       } else {
         dependencies.push({ release, lines });
       }
@@ -112,7 +160,7 @@ export function readInventory(root) {
   if (!drivers.length) throw new Error('No kernel modules or built-in module index in the root');
 
   // Surface crossings for review. A core module cannot use a dependency that
-  // disappears into a pack. The builder must also resolve softdeps and firmware.
+  // disappears into a pack. Soft dependencies are separate from required ones.
   const groups = new Map(drivers.map(({ release, module, group }) => [`${release}/${module}`, group]));
   const dependencyReview = dependencies.flatMap(({ release, lines }) => lines.flatMap(line => {
     const [module, list] = line.split(':');
@@ -124,7 +172,8 @@ export function readInventory(root) {
     });
   }));
   return { packages, drivers, firmware, initrds, kernels: kernelCopies(entries),
-    dependencyIndexes: dependencies.map(({ release }) => release), dependencyReview };
+    dependencyIndexes: dependencies.map(({ release }) => release), dependencyReview,
+    softDependencyReview: reviewSoftDependencies(drivers, dependencyReview, requests, aliases) };
 }
 
 export function rootAllowlist(entries) {
