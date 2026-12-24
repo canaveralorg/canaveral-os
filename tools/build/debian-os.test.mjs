@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { constants, zstdCompressSync } from 'node:zlib';
 import { measureErofs, measureUki, validateImage } from './debian-os/image.mjs';
-import { readInventory, rootAllowlist, rootEntries } from './debian-os/inventory.mjs';
+import { matchPackagePaths, readInventory, rootAllowlist, rootEntries } from './debian-os/inventory.mjs';
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'debian-os-test-'));
@@ -195,24 +195,87 @@ function measureFixture(t) {
 [ "$5" = "$FIXTURE_DIR/slot.raw" ] || exit 3
 cp -R "$FIXTURE_DIR/tree" "\${1#--extract=}"
 `, 0o755);
-  function run(initrd, allowedInitrd) {
+  function run(initrd, allowedInitrd, ...args) {
     const boot = bootFile(0xaa64, initrd);
     const uki = write('boot.efi', boot);
     const policy = { architecture: 'arm64', maxCoreBytes: 12288 + boot.length, maxInitrdBytes: initrd.length,
       maxPackBytes: { wifi: 4 }, rootAllowlist: allowlist, initrdAllowlist: allowedInitrd };
     const policyFile = write('policy.json', JSON.stringify(policy));
     return spawnSync(process.execPath, [fileURLToPath(new URL('./debian-os.mjs', import.meta.url)),
-      'measure', root, uki, '--pack', `wifi=${pack}`, '--policy', policyFile],
+      'measure', root, uki, '--pack', `wifi=${pack}`, '--policy', policyFile, ...args],
       { encoding: 'utf8', env: { ...process.env, PATH: `${dir}/bin:${process.env.PATH}`, FIXTURE_DIR: dir } });
   }
   return { write, run };
 }
+
+test('the measured root separates matching package paths, shared files and missing lists', t => {
+  const { dir, write } = fixture(t);
+  write('usr/lib/modules/6.12/modules.builtin', 'kernel/fs/ext4/ext4.ko\n');
+  write('var/lib/dpkg/status', [
+    packageRecord('systemd'), packageRecord('libc6'), packageRecord('apt'),
+    packageRecord('unlisted'), packageRecord('removed', 'deinstall ok config-files'),
+  ].join('\n\n'));
+  const binary = write('usr/bin/example', 'staged');
+  symlinkSync('example', join(dirname(binary), 'alias'));
+  symlinkSync('usr/bin', join(dir, 'bin'));
+  write('usr/bin/apt', 'build only');
+  write('var/lib/dpkg/info/systemd.list', '/.\n/usr/bin\n/bin/example\n/usr/bin/example\n/bin/alias\n');
+  write('var/lib/dpkg/info/libc6:arm64.list', '/usr/bin/alias\n');
+  write('var/lib/dpkg/info/apt.list', '/usr/bin/apt\n/etc/config\n');
+  write('var/lib/dpkg/info/removed.list', '/usr/bin/example\n');
+  const capture = spawnSync(process.execPath, [fileURLToPath(new URL('./debian-os.mjs', import.meta.url)),
+    'inventory', dir], { encoding: 'utf8' });
+  assert.equal(capture.status, 0, capture.stderr);
+  // Prune the database before measuring. No package is assigned a new
+  // file merely because its list mentioned a missing path.
+  rmSync(join(dir, 'var'), { recursive: true });
+  const { run } = measureFixture(t);
+  const inventory = write('packages.json', capture.stdout);
+  const initrd = compress(cpio([['init', Buffer.from('init')]]));
+  const result = run(initrd, ['init'], '--inventory', inventory);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  const { packages, shared, unmatched } = report.packagePathMatches;
+  assert.deepEqual(packages.map(pkg => [pkg.name, pkg.need, pkg.paths]), [
+    ['apt', 'remove', []], ['libc6', 'start', []], ['systemd', 'start', ['/usr/bin/example']],
+    ['unlisted', 'review', null],
+  ]);
+  assert.deepEqual(shared, [{ path: '/usr/bin/alias', packages: ['libc6:arm64', 'systemd:arm64'] }]);
+  assert.deepEqual(unmatched, ['/etc/config']);
+  const mismatch = run(initrd, ['init'], '--inventory', write('other.json', capture.stdout.replaceAll('arm64', 'amd64')));
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /measured architecture arm64/);
+});
+
+test('package inventories preserve multiarch identities and refuse indirect metadata', t => {
+  const { dir, write } = fixture(t);
+  write('usr/lib/modules/6.12/modules.builtin', 'kernel/fs/ext4/ext4.ko\n');
+  const status = write('var/lib/dpkg/status', [packageRecord('libc6'),
+    packageRecord('libc6').replace('arm64', 'amd64')].join('\n\n'));
+  write('usr/lib/example', 'library');
+  write('var/lib/dpkg/info/libc6.list', '/usr/lib/example\n');
+  const list = write('var/lib/dpkg/info/libc6:arm64.list', '/usr/lib/example\n');
+  const inventory = readInventory(dir);
+  assert.deepEqual(inventory.packages.map(pkg => [pkg.architecture, pkg.stagedPaths]), [
+    ['amd64', null], ['arm64', ['/usr/lib/example']],
+  ]);
+  const report = { architecture: 'arm64', rootAllowlist: [{ path: '/usr/lib/example', type: 'file' }] };
+  assert.throws(() => matchPackagePaths(report, { packages: [{ name: 'libc6' }] }), /staged package paths/);
+  assert.throws(() => matchPackagePaths(report, { packages: [...inventory.packages, inventory.packages[0]] }),
+    /Duplicate package/);
+  symlinkSync(list, join(dir, 'var/lib/dpkg/info/libc6:amd64.list'));
+  assert.throws(() => readInventory(dir), /regular dpkg file list/);
+  rmSync(status);
+  symlinkSync(list, status);
+  assert.throws(() => readInventory(dir), /regular dpkg status/);
+});
 
 test('the CLI measures fixture artifacts and enforces a reviewed policy', t => {
   const { write, run } = measureFixture(t);
   const initrd = compress(cpio([['./init', Buffer.from('fixture')]]));
   const accepted = run(initrd, ['init']);
   assert.equal(accepted.status, 0, accepted.stderr);
+  assert.equal(Object.hasOwn(JSON.parse(accepted.stdout), 'packagePathMatches'), false);
   assert.equal(JSON.parse(accepted.stdout).coreBytes, 13312);
   assert.deepEqual(JSON.parse(accepted.stdout).packBytes, { wifi: 4 });
   write('tree/usr/bin/ssh', 'unexpected', 0o755);
