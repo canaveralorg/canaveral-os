@@ -53,6 +53,7 @@ rsync -a --delete --exclude='/mkosi.output' --exclude='/mkosi.cache' \
 # Only the disk builder writes a repart definition. The source checkout
 # stays read-only and the directory-based development image keeps its kernel.
 mkdir -p "$work/tree/mkosi.finalize.d"
+install -m 0755 "$src/lab/check-core-programs.sh" "$work/tree/mkosi.finalize.d/40-check-core-programs"
 install -m 0755 "$src/lab/omit-root-kernel.sh" "$work/tree/mkosi.finalize.d/50-omit-kernel"
 if [ -n "$daemon" ]; then
   # Stage only the daemon, its service account and the installer unit. The

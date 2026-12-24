@@ -86,7 +86,8 @@ function packageRecord(name, status = 'install ok installed') {
 
 test('inventories installed Debian packages, built-ins, packs, firmware and module dependencies', t => {
   const { dir, write } = fixture(t);
-  write('var/lib/dpkg/status', [packageRecord('systemd'), packageRecord('linux-image-6.12.63+deb13-arm64'),
+  write('var/lib/dpkg/status', [packageRecord('systemd'), packageRecord('systemd-container'),
+    packageRecord('containerd'), packageRecord('linux-image-6.12.63+deb13-arm64'),
     packageRecord('initramfs-tools'), packageRecord('apt'), packageRecord('unknown-package'),
     packageRecord('removed-package', 'deinstall ok config-files')].join('\n\n'));
   const modules = 'usr/lib/modules/6.12.63';
@@ -104,8 +105,10 @@ test('inventories installed Debian packages, built-ins, packs, firmware and modu
   symlinkSync('usr/lib', join(dir, 'lib'));
   const inventory = readInventory(dir);
   assert.deepEqual(Object.fromEntries(inventory.packages.map(({ name, need }) => [name, need])), {
-    systemd: 'start', 'linux-image-6.12.63+deb13-arm64': 'start', 'initramfs-tools': 'build', apt: 'remove', 'unknown-package': 'review',
+    systemd: 'start', 'systemd-container': 'update', containerd: 'remove',
+    'linux-image-6.12.63+deb13-arm64': 'start', 'initramfs-tools': 'build', apt: 'remove', 'unknown-package': 'review',
   });
+  assert.match(inventory.packages.find(pkg => pkg.name === 'systemd-container').reason, /systemd-sysupdate/);
   const groups = new Map(inventory.drivers.map(driver => [driver.module, driver.group]));
   assert.deepEqual(files.map(path => groups.get(path)), ['core', 'review', 'wifi', 'network', 'storage', 'excluded']);
   assert.ok(inventory.drivers.some(driver => driver.builtIn && driver.group === 'core'));
@@ -351,6 +354,51 @@ test('OS lab publishes both slot artifacts even beside a stale memory image', t 
   }
 });
 
+test('ordinary disk builds refuse bundled runtimes before replacing a good release', t => {
+  const { dir, write } = fixture(t);
+  const src = fileURLToPath(new URL('../../', import.meta.url));
+  const root = join(dir, 'staged root');
+  const work = join(dir, 'lab work');
+  write('bin/uname', '#!/bin/sh\necho aarch64\n', 0o755);
+  write('bin/mkosi', [
+    '#!/bin/sh', 'set -eu', 'export SRCDIR="$PWD"',
+    'for hook in mkosi.finalize.d/*; do "$hook"; done',
+  ].join('\n'), 0o755);
+  const run = () => spawnSync('sh', [join(src, 'lab/build.sh'), '2'], {
+    encoding: 'utf8', env: { PATH: join(dir, 'bin') + ':' + process.env.PATH,
+      BUILDROOT: root, CANAVERAL_OS_SRC: src, CANAVERAL_OS_WORK: work },
+  });
+  write('staged root/usr/lib/modules/6.12/vmlinuz', 'kernel');
+  const updater = write('staged root/usr/lib/systemd/systemd-sysupdate', 'updater', 0o755);
+  write('staged root/usr/lib/canaveral-core/canaverald', 'daemon', 0o755);
+  write('staged root/usr/share/bash-completion/completions/runc', 'data');
+  write('staged root/usr/share/doc/containerd/copyright', 'notice');
+  symlinkSync('containerd', join(root, 'usr/share/doc/qemu-utils'));
+  const previous = write('lab work/releases/2/previous', 'accepted');
+  for (const program of ['usr/bin/containerd', 'usr/local/bin/containerd-shim-runc-v2',
+    'usr/sbin/runc', 'opt/bin/qemu-system-x86_64', 'usr/bin/qemu-system-aarch64']) {
+    const file = write('staged root/' + program, 'runtime', 0o755);
+    const result = run();
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /runtime/);
+    assert.equal(readFileSync(previous, 'utf8'), 'accepted');
+    rmSync(file);
+  }
+  const link = join(root, 'usr/bin/runc');
+  symlinkSync('alternate-runtime', link);
+  assert.equal(run().status, 1);
+  assert.equal(readFileSync(previous, 'utf8'), 'accepted');
+  rmSync(link);
+  const failedScan = write('bin/find', '#!/bin/sh\nexit 9\n', 0o755);
+  assert.notEqual(run().status, 0);
+  assert.equal(readFileSync(previous, 'utf8'), 'accepted');
+  rmSync(failedScan);
+  const clean = run();
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.equal(existsSync(previous), false);
+  assert.equal(readFileSync(updater, 'utf8'), 'updater');
+});
+
 test('only the single staged kernel is omitted from the root slot', t => {
   const { dir, write } = fixture(t);
   const definition = write('tree/mkosi.repart/10-root-a.conf', '[Partition]\nCopyFiles=/\n');
@@ -448,7 +496,8 @@ test('the A/B trial stages one release daemon in all three images and keeps the 
   const os = join(dir, 'os source');
   const work = join(dir, 'lab work');
   const core = join(dir, 'core source');
-  for (const name of ['lab/build.sh', 'lab/lib.sh', 'lab/omit-root-kernel.sh', 'mkosi.conf', 'mkosi.extra/usr/lib/canaveral-os/health',
+  for (const name of ['lab/build.sh', 'lab/lib.sh', 'lab/check-core-programs.sh', 'lab/omit-root-kernel.sh',
+    'mkosi.conf', 'mkosi.extra/usr/lib/canaveral-os/health',
     'mkosi.profiles/dev/mkosi.extra/usr/lib/sysusers.d/canaveral-core.conf']) {
     write('os source/' + name, readFileSync(new URL('../../' + name, import.meta.url)));
   }

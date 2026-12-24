@@ -9,7 +9,7 @@ const packageReasons = new Map(Object.entries({
   'systemd': ['start', 'PID 1, networkd, and service supervision'],
   'systemd-boot': ['update', 'UEFI boot entries, trial boot counting, and fallback'],
   'systemd-boot-efi': ['start', 'UEFI boot loader and unified kernel image stubs'],
-  'systemd-container': ['review', 'Check which installed tools, if any, are needed for runtime add-ons'],
+  'systemd-container': ['update', 'Debian Trixie supplies systemd-sysupdate here for A/B root and boot updates'],
   udev: ['start', 'Device discovery and module autoloading'],
   kmod: ['start', 'Module loading for the boot disk and node hardware'],
   dbus: ['run', 'System bus for daemon and service-manager interactions'],
