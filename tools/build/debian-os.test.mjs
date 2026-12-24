@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -354,16 +354,76 @@ test('OS lab publishes both slot artifacts even beside a stale memory image', t 
   }
 });
 
+// Mimic mkosi's split files without copying the padding of a sparse slot.
+function splitArtifacts(write, ...steps) {
+  const slot = write('bin/slot.raw', rootSlot());
+  const boot = write('bin/arm64.efi', bootFile(0xaa64));
+  write('bin/x86-64.efi', bootFile(0x8664));
+  write('bin/mkosi', [
+    '#!/bin/sh', 'set -eu',
+    'for arg do case "$arg" in',
+    '  --output-dir=*) out=${arg#*=} ;; --architecture=*) arch=${arg#*=} ;; --image-version=*) v=${arg#*=} ;;',
+    'esac; done',
+    ...steps,
+    'ln "${0%/*}/slot.raw" "$out/canaveral_$v.root-$arch.raw"',
+    'cp "${0%/*}/$arch.efi" "$out/canaveral_$v.efi"',
+  ].join('\n'), 0o755);
+  return { slot, boot };
+}
+
+test('ordinary arm64 builds enforce separate plain and daemon size limits without counting slot padding', t => {
+  const { dir, write } = fixture(t);
+  const src = fileURLToPath(new URL('../../', import.meta.url));
+  const work = join(dir, 'lab work');
+  const { slot, boot } = splitArtifacts(write);
+  write('bin/uname', '#!/bin/sh\necho aarch64\n', 0o755);
+  const initrd = compress(cpio([['./init', Buffer.from('init')]]));
+  writeFileSync(boot, bootFile(0xaa64, initrd));
+  write('tree/usr/bin/service', 'fixture', 0o755);
+  write('bin/fsck.erofs', '#!/bin/sh\ncp -R "${0%/*}/../tree" "${1#--extract=}"\n', 0o755);
+  const daemon = write('canaverald', 'daemon', 0o755);
+  write('core/src/apps/daemon/install/fixtures/canaveral-core.service', '[Service]\n');
+  for (const [binary, limit] of [['', 249224704], [daemon, 288239616]]) {
+    const root = rootSlot();
+    const blocks = Math.floor((limit - 4096) / 4096);
+    root.writeUInt32LE(blocks, 1060);
+    writeFileSync(slot, root);
+    truncateSync(slot, 2 ** 31);
+    const run = (...args) => spawnSync('sh', [join(src, 'lab/build.sh'), '2', ...args], {
+      encoding: 'utf8', env: { PATH: join(dir, 'bin') + ':' + process.env.PATH,
+        CANAVERAL_OS_SRC: src, CANAVERAL_OS_WORK: work, CANAVERAL_CORE_SRC: join(dir, 'core'),
+        CANAVERAL_OS_DAEMON: binary },
+    });
+    const bootBytes = limit - blocks * 4096;
+    truncateSync(boot, bootBytes);
+    const exact = run();
+    assert.equal(exact.status, 0, exact.stderr);
+    const policy = write('permissive.json', JSON.stringify({
+      architecture: 'arm64', maxCoreBytes: limit + 1, maxInitrdBytes: initrd.length, maxPackBytes: {},
+      rootAllowlist: rootAllowlist(rootEntries(join(dir, 'tree'))), initrdAllowlist: ['init'],
+    }));
+    const measured = run('--policy', policy);
+    assert.equal(measured.status, 0, measured.stderr);
+    assert.equal(JSON.parse(readFileSync(join(work, 'releases/2/measurement.json'))).coreBytes, limit);
+    const previous = write('lab work/releases/2/previous', 'accepted');
+    truncateSync(boot, bootBytes + 1);
+    for (const args of [[], ['--broken'], ['--measure'], ['--policy', policy]]) {
+      const oversized = run(...args);
+      assert.equal(oversized.status, 1, oversized.stderr);
+      assert.match(oversized.stderr, new RegExp(`Core is ${limit + 1} bytes, above its ${limit}-byte limit`));
+      assert.equal(readFileSync(previous, 'utf8'), 'accepted');
+      assert.deepEqual(readdirSync(join(work, 'releases')), ['2']);
+    }
+  }
+});
+
 test('ordinary disk builds refuse bundled runtimes before replacing a good release', t => {
   const { dir, write } = fixture(t);
   const src = fileURLToPath(new URL('../../', import.meta.url));
   const root = join(dir, 'staged root');
   const work = join(dir, 'lab work');
   write('bin/uname', '#!/bin/sh\necho aarch64\n', 0o755);
-  write('bin/mkosi', [
-    '#!/bin/sh', 'set -eu', 'export SRCDIR="$PWD"',
-    'for hook in mkosi.finalize.d/*; do "$hook"; done',
-  ].join('\n'), 0o755);
+  splitArtifacts(write, 'export SRCDIR="$PWD"', 'for hook in mkosi.finalize.d/*; do "$hook"; done');
   const run = () => spawnSync('sh', [join(src, 'lab/build.sh'), '2'], {
     encoding: 'utf8', env: { PATH: join(dir, 'bin') + ':' + process.env.PATH,
       BUILDROOT: root, CANAVERAL_OS_SRC: src, CANAVERAL_OS_WORK: work },
@@ -433,7 +493,7 @@ test('native labs agree on the kernel, serial console, boot firmware and update 
   const { dir, write } = fixture(t);
   const src = fileURLToPath(new URL('../../', import.meta.url));
   write('bin/uname', '#!/bin/sh\ntest "$1" = -m || exit 1\necho "$HOST_CPU"\n', 0o755);
-  write('bin/mkosi', '#!/bin/sh\nprintf "%s\\n" "$@" > "$CANAVERAL_OS_WORK/build-args"\n', 0o755);
+  splitArtifacts(write, 'printf "%s\\n" "$@" > "$CANAVERAL_OS_WORK/build-args"');
   for (const qemu of ['qemu-system-aarch64', 'qemu-system-x86_64']) {
     write('bin/' + qemu, '#!/bin/sh\nprintf "%s\\n" "${0##*/}" "$@"\n', 0o755);
   }
@@ -497,6 +557,8 @@ test('the A/B trial stages one release daemon in all three images and keeps the 
   const work = join(dir, 'lab work');
   const core = join(dir, 'core source');
   for (const name of ['lab/build.sh', 'lab/lib.sh', 'lab/check-core-programs.sh', 'lab/omit-root-kernel.sh',
+    'lab/check-core-size.mjs', 'tools/build/debian-os/image.mjs', 'tools/build/debian-os/initrd.mjs',
+    'tools/build/debian-os/inventory.mjs',
     'mkosi.conf', 'mkosi.extra/usr/lib/canaveral-os/health',
     'mkosi.profiles/dev/mkosi.extra/usr/lib/sysusers.d/canaveral-core.conf']) {
     write('os source/' + name, readFileSync(new URL('../../' + name, import.meta.url)));
@@ -514,12 +576,11 @@ test('the A/B trial stages one release daemon in all three images and keeps the 
     'echo daemon >> "$CANAVERAL_OS_WORK/target/release/canaverald"',
     'chmod +x "$CANAVERAL_OS_WORK/target/release/canaverald"',
   ].join('\n'), 0o755);
-  write('bin/mkosi', [
-    '#!/bin/sh', 'set -eu',
-    'for arg do case "$arg" in --output-dir=*) out=${arg#*=} ;; --extra-tree=*)',
+  splitArtifacts(write,
+    'for arg do case "$arg" in --extra-tree=*)',
     '  test -f "${arg#*=}/usr/lib/canaveral-os/break-health"; touch "$out/broken" ;; esac; done',
     'cp -R mkosi.extra "$out/staged"',
-  ].join('\n'), 0o755);
+  );
   write('os source/lab/scenario.sh', 'echo "trial $CANAVERAL_OS_WORK ${CANAVERAL_OS_DAEMON:-plain}"\n');
   const run = (...args) => spawnSync('sh', [fileURLToPath(new URL('../../lab/dev.sh', import.meta.url)), 'vm', ...args], {
     encoding: 'utf8', env: { PATH: join(dir, 'bin') + ':' + process.env.PATH,

@@ -27,6 +27,10 @@ src=${CANAVERAL_OS_SRC:-$(cd "$(dirname "$0")/.." && pwd -P)}
 src=$(cd "$src" && pwd -P)
 . "$src/lab/lib.sh"
 case $work in /?*) ;; *) echo "CANAVERAL_OS_WORK must be an absolute path" >&2; exit 2 ;; esac
+if [ "$lab_arch" = arm64 ] && ! command -v node >/dev/null; then
+  echo "Checking the ARM64 image size requires Node.js on the builder" >&2
+  exit 2
+fi
 if [ "$measure" = 1 ]; then
   if ! node -e 'process.exit(typeof require("node:zlib").zstdDecompressSync === "function" ? 0 : 1)' ||
       ! command -v fsck.erofs >/dev/null || ! command -v jq >/dev/null; then
@@ -86,12 +90,18 @@ mkosi --architecture="$lab_arch" --image-version="$version" \
   --cache-dir="$work/cache" \
   --output-dir="$out" \
   "$@" -f build
+root_slot=$out/canaveral_$version.root-$lab_arch.raw
+boot_file=$out/canaveral_$version.efi
+# Only ARM64 has a measured baseline. An optional policy may tighten it.
+if [ "$lab_arch" = arm64 ]; then
+  variant=plain
+  if [ -n "$daemon" ]; then variant=daemon; fi
+  node "$src/lab/check-core-size.mjs" "$variant" "$root_slot" "$boot_file"
+fi
 if [ "$measure" = 1 ]; then
   set --
   if [ -n "$policy" ]; then set -- --policy "$policy"; fi
-  node "$src/tools/build/debian-os.mjs" measure \
-    "$out/canaveral_$version.root-$lab_arch.raw" "$out/canaveral_$version.efi" \
-    "$@" > "$out/measurement.json"
+  node "$src/tools/build/debian-os.mjs" measure "$root_slot" "$boot_file" "$@" > "$out/measurement.json"
   expected=$lab_arch
   if [ "$lab_arch" = x86-64 ]; then expected=amd64; fi
   jq -e --arg arch "$expected" '.architecture == $arch' "$out/measurement.json" >/dev/null ||

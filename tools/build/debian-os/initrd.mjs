@@ -1,4 +1,5 @@
-import { zstdDecompressSync } from 'node:zlib';
+// Ordinary disk builds use only the image headers and need no zstd support.
+import * as zlib from 'node:zlib';
 
 const newcHeaderBytes = 110;
 const zstdMagic = 0xfd2fb528;
@@ -63,7 +64,8 @@ export function listInitrdPaths(initrd) {
       }
       if (allowZstd && offset + 4 <= buffer.length && buffer.readUInt32LE(offset) === zstdMagic) {
         const end = zstdFrameEnd(buffer, offset);
-        readMembers(zstdDecompressSync(buffer.subarray(offset, end)), false);
+        if (!zlib.zstdDecompressSync) throw new Error('Reading a zstd initrd requires Node.js with zstd');
+        readMembers(zlib.zstdDecompressSync(buffer.subarray(offset, end)), false);
         offset = end;
         continue;
       }
