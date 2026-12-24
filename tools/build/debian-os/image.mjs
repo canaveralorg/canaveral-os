@@ -86,18 +86,23 @@ export function measureUki(path, copyInitrd) {
   });
 }
 
-export function measureImage(rootImage, ukiPath, packs) {
+// A size check only needs the headers. Full inventory also reads the initrd.
+export function measureCore(rootImage, ukiPath, copyInitrd) {
   const root = measureErofs(rootImage);
+  const uki = measureUki(ukiPath, copyInitrd);
+  return { architecture: uki.architecture, root, uki, coreBytes: root.filesystemBytes + uki.bytes };
+}
+
+export function measureImage(rootImage, ukiPath, packs) {
   let initrdAllowlist;
-  const uki = measureUki(ukiPath, initrd => { initrdAllowlist = listInitrdPaths(initrd); });
+  const core = measureCore(rootImage, ukiPath, initrd => { initrdAllowlist = listInitrdPaths(initrd); });
   const dir = mkdtempSync(join(tmpdir(), 'debian-os-image-'));
   try {
     const extracted = join(dir, 'root');
     execFileSync('fsck.erofs', [`--extract=${extracted}`, '--no-preserve-owner', '--preserve-perms', '--', rootImage]);
     const entries = rootEntries(extracted);
     const packBytes = Object.fromEntries([...packs].map(([name, path]) => [name, fileBytes(statSync(path), path)]));
-    return { architecture: uki.architecture,
-      root, uki, coreBytes: root.filesystemBytes + uki.bytes, packBytes,
+    return { ...core, packBytes,
       kernelCopies: kernelCopies(entries), rootAllowlist: rootAllowlist(entries), initrdAllowlist };
   } finally {
     // fsck.erofs may preserve restrictive directory modes. This scratch tree
