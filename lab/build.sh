@@ -27,13 +27,13 @@ src=${CANAVERAL_OS_SRC:-$(cd "$(dirname "$0")/.." && pwd -P)}
 src=$(cd "$src" && pwd -P)
 . "$src/lab/lib.sh"
 case $work in /?*) ;; *) echo "CANAVERAL_OS_WORK must be an absolute path" >&2; exit 2 ;; esac
-if [ "$lab_arch" = arm64 ] && ! command -v node >/dev/null; then
-  echo "Checking the ARM64 image size requires Node.js on the builder" >&2
+if ! command -v node >/dev/null; then
+  echo "Checking the split image requires Node.js on the builder" >&2
   exit 2
 fi
 if [ "$measure" = 1 ]; then
-  if ! command -v node >/dev/null || ! command -v fsck.erofs >/dev/null || ! command -v jq >/dev/null; then
-    echo "Measuring an image requires Node.js, fsck.erofs and jq on the builder" >&2
+  if ! command -v fsck.erofs >/dev/null || ! command -v jq >/dev/null; then
+    echo "Measuring an image requires fsck.erofs and jq on the builder" >&2
     exit 2
   fi
   if ! node -e 'process.exit(typeof require("node:zlib").zstdDecompressSync === "function" ? 0 : 1)' &&
@@ -103,12 +103,11 @@ mkosi --architecture="$lab_arch" --image-version="$version" \
   "$@" -f build
 root_slot=$out/canaveral_$version.root-$lab_arch.raw
 boot_file=$out/canaveral_$version.efi
-# Only ARM64 has a measured baseline. An optional policy may tighten it.
-if [ "$lab_arch" = arm64 ]; then
-  variant=plain
-  if [ -n "$daemon" ]; then variant=daemon; fi
-  node "$src/lab/check-core-size.mjs" "$variant" "$root_slot" "$boot_file"
-fi
+# Check both split files before replacing the previous release, even when
+# the builder is not producing the optional full measurement.
+variant=plain
+if [ -n "$daemon" ]; then variant=daemon; fi
+node "$src/lab/check-core-size.mjs" "$variant" "$root_slot" "$boot_file" "$lab_arch"
 if [ "$measure" = 1 ]; then
   set --
   if [ -n "$policy" ]; then set -- --policy "$policy"; fi
