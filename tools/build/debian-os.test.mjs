@@ -730,6 +730,47 @@ test('ordinary arm64 builds enforce separate plain and daemon size limits withou
   }
 });
 
+test('ordinary x86-64 builds keep the previous release on a mismatched UKI or invalid root', t => {
+  const { dir, write } = fixture(t);
+  const src = fileURLToPath(new URL('../../', import.meta.url));
+  const work = join(dir, 'lab work');
+  const { slot } = splitArtifacts(write);
+  write('bin/uname', '#!/bin/sh\necho x86_64\n', 0o755);
+  const run = (...args) => spawnSync('sh', [join(src, 'lab/build.sh'), '2', ...args], {
+    encoding: 'utf8', env: { PATH: join(dir, 'bin') + ':' + process.env.PATH,
+      CANAVERAL_OS_SRC: src, CANAVERAL_OS_WORK: work },
+  });
+  const accepted = run();
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const previous = write('lab work/releases/2/previous', 'accepted');
+  write('bin/x86-64.efi', bootFile(0xaa64));
+  const mismatch = run();
+  assert.equal(mismatch.status, 1, mismatch.stderr);
+  assert.match(mismatch.stderr, /Boot image architecture does not match x86-64/);
+  assert.equal(readFileSync(previous, 'utf8'), 'accepted');
+  write('bin/x86-64.efi', bootFile(0x8664));
+  // The fake builder hard-links the slot. Keep the accepted file intact.
+  rmSync(slot);
+  writeFileSync(slot, Buffer.alloc(32768));
+  const invalid = run('--broken');
+  assert.equal(invalid.status, 1, invalid.stderr);
+  assert.match(invalid.stderr, /Expected a single-device, 32-bit EROFS image/);
+  assert.equal(readFileSync(previous, 'utf8'), 'accepted');
+  assert.deepEqual(readFileSync(join(work, 'releases/2/canaveral_2.root-x86-64.raw')), rootSlot());
+  assert.deepEqual(readFileSync(join(work, 'releases/2/canaveral_2.efi')), bootFile(0x8664));
+  assert.deepEqual(readdirSync(join(work, 'releases')), ['2']);
+
+  // An x86-64 build does not inherit the ARM64 size ceiling.
+  const large = rootSlot();
+  large.writeUInt32LE(65536, 1060);
+  writeFileSync(slot, large);
+  truncateSync(slot, 65536 * 4096);
+  const larger = run();
+  assert.equal(larger.status, 0, larger.stderr);
+  assert.equal(existsSync(previous), false);
+  assert.equal(measureErofs(join(work, 'releases/2/canaveral_2.root-x86-64.raw')).filesystemBytes, 65536 * 4096);
+});
+
 test('ordinary disk builds refuse bundled runtimes before replacing a good release', t => {
   const { dir, write } = fixture(t);
   const src = fileURLToPath(new URL('../../', import.meta.url));
@@ -839,9 +880,7 @@ test('native labs agree on the kernel, serial console, boot firmware and update 
     assert.ok(config.includes('console=' + serial + ' '));
     assert.ok(staged('mkosi.extra/usr/lib/sysupdate.d/10-root.transfer')
       .includes('MatchPattern=canaveral_@v.root-%a.raw'));
-    write(cpu + '/releases/2/canaveral_2.efi', 'uki');
     const root = 'canaveral_2.root-' + arch + '.raw';
-    write(cpu + '/releases/2/' + root, arch);
     const result = run(cpu, '-ec', [
       '. "$CANAVERAL_OS_SRC/lab/lib.sh"',
       '(cp() { echo "$*"; }; node_install trial)',
@@ -855,7 +894,8 @@ test('native labs agree on the kernel, serial console, boot firmware and update 
     assert.deepEqual(args.slice(2, 7), ['qemu-system-' + cpu, '-machine', machine, '-accel', 'kvm']);
     assert.ok(args.includes('if=pflash,format=raw,readonly=on,file=/usr/share/' + firmware));
     assert.ok(args.includes('if=pflash,format=raw,file=' + join(work, 'nodes/trial/vars.fd')));
-    assert.equal(readFileSync(join(work, 'mirror', root), 'utf8'), arch);
+    assert.deepEqual(readFileSync(join(work, 'mirror', root)), rootSlot());
+    assert.deepEqual(readFileSync(join(work, 'mirror/canaveral_2.efi')), bootFile(arch === 'arm64' ? 0xaa64 : 0x8664));
     assert.ok(readFileSync(join(work, 'mirror/SHA256SUMS'), 'utf8').includes(root));
   }
   const old = write('other/releases/2/old', 'stored release');
