@@ -335,41 +335,108 @@ test('rejects size growth, changed entry types or links, missing entries, and wr
   assert.throws(() => validateImage(report, { ...policy, rootAllowlist: [] }), /reviewed allowlists/);
 });
 
-test('a checked build replaces the lab release only after its split images pass', t => {
+// Run the actual host-side hook against a disposable package database.
+// The final EROFS fixture below intentionally has no dpkg metadata.
+const runInventoryHook = [
+  'hook=mkosi.postinst.d/60-capture-inventory',
+  'if [ -x "$hook" ]; then',
+  '  root=$out/staging',
+  '  mkdir -p "$root/var/lib/dpkg/info" "$root/usr/bin" "$root/usr/lib/modules/6.12"',
+  '  echo kernel/fs/ext4/ext4.ko > "$root/usr/lib/modules/6.12/modules.builtin"',
+  '  pkgarch=arm64; if [ "$arch" = x86-64 ]; then pkgarch=amd64; fi',
+  '  printf "Package: systemd\\nStatus: install ok installed\\nArchitecture: %s\\nVersion: 1\\n" "$pkgarch" > "$root/var/lib/dpkg/status"',
+  '  printf "/usr/bin/service\\n/usr/bin/removed\\n" > "$root/var/lib/dpkg/info/systemd.list"',
+  '  touch "$root/usr/bin/service" "$root/usr/bin/removed"',
+  '  if [ -f fail-inventory ]; then rm "$root/var/lib/dpkg/status"; fi',
+  '  SRCDIR="$PWD" BUILDROOT="$root" OUTPUTDIR="$out" "$hook" final',
+  '  rm -r "$root"',
+  'fi',
+];
+
+function checkedBuildFixture(t, { nativeZstd = true } = {}) {
   const { dir, write } = fixture(t);
   const src = fileURLToPath(new URL('../../', import.meta.url));
   const work = join(dir, 'lab work');
   const output = join(work, 'releases/2');
-  const initrd = compress(cpio([['./init', Buffer.from('init')]]));
+  const cpioData = cpio([['./init', Buffer.from('init')]]);
+  const initrd = compress(cpioData);
   write('slot.raw', rootSlot());
   write('tree/usr/bin/service', 'fixture', 0o755);
   write('bin/uname', '#!/bin/sh\necho "$HOST_CPU"\n', 0o755);
   write('bin/mkosi', [
     '#!/bin/sh', 'set -eu',
     'for arg do case "$arg" in --output-dir=*) out=${arg#*=} ;; --architecture=*) arch=${arg#*=} ;; esac; done',
+    ...runInventoryHook,
     'cp "$FIXTURE/slot.raw" "$out/canaveral_2.root-$arch.raw"',
     'cp "$FIXTURE/boot.efi" "$out/canaveral_2.efi"',
   ].join('\n'), 0o755);
   write('bin/fsck.erofs', '#!/bin/sh\ncp -R "$FIXTURE/tree" "${1#--extract=}"\n', 0o755);
+  const nodeOptions = nativeZstd ? '' :
+    `--require="${write('node20.cjs', 'require("node:zlib").zstdDecompressSync = undefined;\n')}"`;
   const run = (cpu, ...args) => spawnSync('sh', [join(src, 'lab/build.sh'), '2', ...args], {
     encoding: 'utf8', cwd: dir, env: { PATH: join(dir, 'bin') + ':' + process.env.PATH,
-      HOST_CPU: cpu, FIXTURE: dir, CANAVERAL_OS_SRC: src, CANAVERAL_OS_WORK: work },
+      NODE_OPTIONS: nodeOptions, HOST_CPU: cpu, FIXTURE: dir, CANAVERAL_OS_SRC: src, CANAVERAL_OS_WORK: work },
   });
   const report = () => JSON.parse(readFileSync(join(output, 'measurement.json'), 'utf8'));
   const check = (cpu, ...args) => {
     const result = run(cpu, ...args);
     assert.equal(result.status, 0, result.stderr);
   };
+  return { dir, work, output, write, cpioData, initrd, run, check, report };
+}
+
+test('a lab builder without native zstd checks every frame and preserves its last good release', t => {
+  const { dir, work, write, cpioData, initrd, run, check, report } = checkedBuildFixture(t, { nativeZstd: false });
+  // Model Debian 13's Node.js 20. Only exact, individual frames may reach
+  // zstd, and the second archive must still be checked against the policy.
+  const later = cpio([['bin/later', Buffer.from('tool')]]);
+  write('first.zst', initrd);
+  write('first.cpio', cpioData);
+  write('later.zst', compress(later));
+  write('later.cpio', later);
+  write('bin/zstd', [
+    '#!/bin/sh', 'set -eu', 'test "$*" = -qdc', 'cat > "$FIXTURE/frame"',
+    'for name in first later; do',
+    '  if cmp -s "$FIXTURE/frame" "$FIXTURE/$name.zst"; then cat "$FIXTURE/$name.cpio"; exit; fi',
+    'done', 'exit 1',
+  ].join('\n'), 0o755);
+  const both = Buffer.concat([pad4(initrd), compress(later)]);
+  const boot = bootFile(0x8664, both);
+  write('boot.efi', boot);
+  check('x86_64', '--measure');
+  assert.deepEqual(report().initrdAllowlist, ['bin/later', 'init']);
+  const policy = { architecture: 'amd64', maxCoreBytes: 12288 + boot.length, maxInitrdBytes: both.length,
+    maxPackBytes: {}, rootAllowlist: rootAllowlist(rootEntries(join(dir, 'tree'))), initrdAllowlist: ['init'] };
+  write('reviewed policy.json', JSON.stringify(policy));
+  const previous = write('lab work/releases/2/previous', 'accepted');
+  const unlisted = run('x86_64', '--policy', 'reviewed policy.json');
+  assert.equal(unlisted.status, 1, unlisted.stderr);
+  assert.match(unlisted.stderr, /Unlisted initrd path: bin\/later/);
+  write('later.zst', 'invalid');
+  const failed = run('x86_64', '--measure');
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stderr, /zstd/);
+  assert.equal(readFileSync(previous, 'utf8'), 'accepted');
+  assert.deepEqual(readdirSync(join(work, 'releases')), ['2']);
+});
+
+test('a checked build replaces the lab release only after its split images pass', t => {
+  const { dir, work, output, write, initrd, run, check, report } = checkedBuildFixture(t);
   for (const [cpu, machine, architecture] of [['aarch64', 0xaa64, 'arm64'], ['x86_64', 0x8664, 'amd64']]) {
     const boot = bootFile(machine, initrd);
     write('boot.efi', boot);
     check(cpu, '--measure');
     assert.equal(report().architecture, architecture);
+    const staged = JSON.parse(readFileSync(join(output, 'inventory.json'), 'utf8'));
+    assert.deepEqual(staged.packages[0].stagedPaths, ['/usr/bin/removed', '/usr/bin/service']);
+    assert.equal(staged.packages[0].architecture, architecture);
+    assert.deepEqual(report().packagePathMatches.packages[0].paths, ['/usr/bin/service']);
     const policy = { architecture, maxCoreBytes: 12288 + boot.length, maxInitrdBytes: initrd.length,
       maxPackBytes: {}, rootAllowlist: rootAllowlist(rootEntries(join(dir, 'tree'))), initrdAllowlist: ['init'] };
     write('reviewed policy.json', JSON.stringify(policy));
     check(cpu, '--policy', 'reviewed policy.json');
     assert.equal(report().coreBytes, policy.maxCoreBytes);
+    assert.equal(report().packagePathMatches.packages[0].architecture, architecture);
     write('lab work/releases/2/previous', 'accepted');
     write('too small.json', JSON.stringify({ ...policy, maxCoreBytes: policy.maxCoreBytes - 1 }));
     const oversized = run(cpu, '--policy', 'too small.json');
@@ -385,11 +452,19 @@ test('a checked build replaces the lab release only after its split images pass'
   const mismatch = run('aarch64', '--measure');
   assert.equal(mismatch.status, 1, mismatch.stderr);
   assert.match(mismatch.stderr, /architecture does not match/);
+  write('lab work/tree/fail-inventory');
+  const missing = run('x86_64', '--measure');
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.match(missing.stderr, /Expected a regular dpkg status file/);
+  assert.deepEqual(readdirSync(join(work, 'releases')), ['2']);
   for (const flags of [['--policy'], ['--policy', 'missing'], ['--measure', '--policy', 'reviewed policy.json']]) {
     assert.equal(run('aarch64', ...flags).status, 2);
   }
   assert.equal(readFileSync(join(output, 'previous'), 'utf8'), 'accepted');
   assert.equal(report().architecture, 'amd64');
+  check('x86_64');
+  assert.equal(existsSync(join(output, 'inventory.json')), false);
+  assert.equal(existsSync(join(output, 'measurement.json')), false);
   assert.deepEqual(readdirSync(join(work, 'releases')), ['2']);
 });
 
@@ -427,6 +502,7 @@ function splitArtifacts(write, ...steps) {
     'for arg do case "$arg" in',
     '  --output-dir=*) out=${arg#*=} ;; --architecture=*) arch=${arg#*=} ;; --image-version=*) v=${arg#*=} ;;',
     'esac; done',
+    ...runInventoryHook,
     ...steps,
     'ln "${0%/*}/slot.raw" "$out/canaveral_$v.root-$arch.raw"',
     'cp "${0%/*}/$arch.efi" "$out/canaveral_$v.efi"',
