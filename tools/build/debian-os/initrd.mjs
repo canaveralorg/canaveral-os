@@ -1,4 +1,5 @@
 // Ordinary disk builds use only the image headers and need no zstd support.
+import { execFileSync } from 'node:child_process';
 import * as zlib from 'node:zlib';
 
 const newcHeaderBytes = 110;
@@ -32,7 +33,7 @@ function cpioEntry(buffer, offset) {
 }
 
 // Find a frame boundary without handing the following ukify padding or frame
-// to the decompressor. Node's zstd implementation validates the frame itself.
+// to the decompressor. The selected decoder validates the frame itself.
 function zstdFrameEnd(buffer, start) {
   const descriptor = buffer[start + 4];
   if (descriptor === undefined) throw new Error('Truncated initrd zstd frame header');
@@ -64,8 +65,13 @@ export function listInitrdPaths(initrd) {
       }
       if (allowZstd && offset + 4 <= buffer.length && buffer.readUInt32LE(offset) === zstdMagic) {
         const end = zstdFrameEnd(buffer, offset);
-        if (!zlib.zstdDecompressSync) throw new Error('Reading a zstd initrd requires Node.js with zstd');
-        readMembers(zlib.zstdDecompressSync(buffer.subarray(offset, end)), false);
+        const frame = buffer.subarray(offset, end);
+        // Debian 13's Node.js 20 lacks the native decoder. Give the CLI
+        // exactly one frame so the same checks apply to every later member.
+        const decoded = zlib.zstdDecompressSync
+          ? zlib.zstdDecompressSync(frame)
+          : execFileSync('zstd', ['-qdc'], { input: frame, maxBuffer: 512 * 1024 * 1024 });
+        readMembers(decoded, false);
         offset = end;
         continue;
       }

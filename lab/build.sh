@@ -32,9 +32,13 @@ if [ "$lab_arch" = arm64 ] && ! command -v node >/dev/null; then
   exit 2
 fi
 if [ "$measure" = 1 ]; then
-  if ! node -e 'process.exit(typeof require("node:zlib").zstdDecompressSync === "function" ? 0 : 1)' ||
-      ! command -v fsck.erofs >/dev/null || ! command -v jq >/dev/null; then
-    echo "Measuring an image requires Node.js with zstd, fsck.erofs and jq on the builder" >&2
+  if ! command -v node >/dev/null || ! command -v fsck.erofs >/dev/null || ! command -v jq >/dev/null; then
+    echo "Measuring an image requires Node.js, fsck.erofs and jq on the builder" >&2
+    exit 2
+  fi
+  if ! node -e 'process.exit(typeof require("node:zlib").zstdDecompressSync === "function" ? 0 : 1)' &&
+      ! command -v zstd >/dev/null; then
+    echo "Measuring an image requires zstd on the builder when Node.js lacks it" >&2
     exit 2
   fi
 fi
@@ -54,6 +58,13 @@ trap 'rm -rf "$out"' EXIT
 trap 'exit 130' INT TERM
 rsync -a --delete --exclude='/mkosi.output' --exclude='/mkosi.cache' \
   --include='/mkosi.*' --exclude='/*' "$src/" "$work/tree/"
+if [ "$measure" = 1 ]; then
+  # mkosi exposes the build tree as SRCDIR in its host-side script sandbox.
+  # The sync above removes these inputs before the next ordinary build.
+  mkdir -p "$work/tree/mkosi.postinst.d"
+  rsync -a --exclude='*.test.mjs' "$src/tools/build/" "$work/tree/mkosi.inventory/"
+  install -m 0755 "$src/lab/capture-inventory.sh" "$work/tree/mkosi.postinst.d/60-capture-inventory"
+fi
 # Only the disk builder writes a repart definition. The source checkout
 # stays read-only and the directory-based development image keeps its kernel.
 mkdir -p "$work/tree/mkosi.finalize.d"
@@ -101,7 +112,8 @@ fi
 if [ "$measure" = 1 ]; then
   set --
   if [ -n "$policy" ]; then set -- --policy "$policy"; fi
-  node "$src/tools/build/debian-os.mjs" measure "$root_slot" "$boot_file" "$@" > "$out/measurement.json"
+  node "$src/tools/build/debian-os.mjs" measure "$root_slot" "$boot_file" \
+    --inventory "$out/inventory.json" "$@" > "$out/measurement.json"
   expected=$lab_arch
   if [ "$lab_arch" = x86-64 ]; then expected=amd64; fi
   jq -e --arg arch "$expected" '.architecture == $arch' "$out/measurement.json" >/dev/null ||
