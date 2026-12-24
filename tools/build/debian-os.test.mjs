@@ -92,7 +92,7 @@ test('inventories installed Debian packages, built-ins, packs, firmware and modu
     packageRecord('removed-package', 'deinstall ok config-files')].join('\n\n'));
   const modules = 'usr/lib/modules/6.12.63';
   const virtio = 'kernel/drivers/net/virtio_net.ko.xz';
-  const dependency = 'kernel/drivers/virtio/virtio.ko.xz';
+  const dependency = 'kernel/drivers/net/net_failover.ko.xz';
   const files = [virtio, dependency, 'kernel/drivers/net/wireless/intel/iwlwifi/iwlwifi.ko.zst',
     'kernel/drivers/net/ethernet/mellanox/mlx5/core/mlx5_core.ko', 'kernel/drivers/ufs/core/ufshcd-core.ko.gz',
     'kernel/drivers/net/can/vcan.ko'];
@@ -110,13 +110,31 @@ test('inventories installed Debian packages, built-ins, packs, firmware and modu
   });
   assert.match(inventory.packages.find(pkg => pkg.name === 'systemd-container').reason, /systemd-sysupdate/);
   const groups = new Map(inventory.drivers.map(driver => [driver.module, driver.group]));
-  assert.deepEqual(files.map(path => groups.get(path)), ['core', 'review', 'wifi', 'network', 'storage', 'excluded']);
+  assert.deepEqual(files.map(path => groups.get(path)), ['core', 'network', 'wifi', 'network', 'storage', 'excluded']);
   assert.ok(inventory.drivers.some(driver => driver.builtIn && driver.group === 'core'));
-  assert.deepEqual(inventory.dependencyReview, [{ release: '6.12.63', module: virtio, dependency, group: 'review' }]);
+  assert.deepEqual(inventory.dependencyReview, [{ release: '6.12.63', module: virtio, dependency, group: 'network' }]);
   assert.equal(inventory.firmware[0].bytes, 8);
   assert.equal(inventory.initrds[0].bytes, 14);
   assert.equal(inventory.kernels[0].bytes, 6);
   assert.equal(inventory.drivers.length, files.length + 1);
+});
+
+test('reserves the EFI update filesystem, its default character tables and boot transports for the core', t => {
+  const { dir, write } = fixture(t);
+  write('var/lib/dpkg/status', packageRecord('systemd'));
+  const modules = 'usr/lib/modules/6.12';
+  const esp = ['fs/fat/fat', 'fs/fat/vfat', 'fs/nls/nls_ascii', 'fs/nls/nls_cp437', 'fs/efivarfs/efivarfs'];
+  const boot = [...esp, 'drivers/pci/controller/vmd'];
+  const builtin = ['fs/nls/nls_base', 'drivers/virtio/virtio', 'drivers/virtio/virtio_ring',
+    'drivers/virtio/virtio_pci', 'drivers/virtio/virtio_pci_modern_dev', 'drivers/virtio/virtio_pci_legacy_dev'];
+  for (const name of [...boot, 'fs/fat/msdos', 'fs/nls/nls_cp850', 'drivers/virtio/virtio_balloon']) {
+    write(`${modules}/kernel/${name}.ko.xz`, 'driver');
+  }
+  write(`${modules}/modules.builtin`, builtin.map(name => `kernel/${name}.ko`).join('\n'));
+  const { drivers } = readInventory(dir);
+  const core = drivers.filter(d => d.group === 'core');
+  assert.deepEqual(core.filter(d => !d.builtIn).map(d => d.module).sort(), boot.map(name => `kernel/${name}.ko.xz`).sort());
+  assert.deepEqual(core.filter(d => d.builtIn).map(d => d.module).sort(), builtin.map(name => `kernel/${name}.ko`).sort());
 });
 
 test('reports soft dependencies of core drivers and their helpers in the same kernel release', t => {

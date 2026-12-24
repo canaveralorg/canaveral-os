@@ -35,6 +35,12 @@ const driverRules = [
   [/^(?:drivers\/net\/wireless|net\/(?:wireless|mac80211))\//, 'wifi', 'Wi-Fi NICs and wireless protocol support'],
   [/^(?:drivers\/net\/(?:can|hamradio)|net\/can)\//, 'excluded', 'Fieldbus and amateur radio do not carry the node network'],
   [/^drivers\/gpu\//, 'excluded', 'GPU drivers belong in runtime add-ons'],
+  // The ESP uses VFAT defaults. Linux requests the code page and charset
+  // at mount time, so they are absent from the hard module dependencies.
+  [/^fs\/(?:fat\/(?:fat|vfat)|nls\/nls_(?:base|cp437|ascii))$/, 'core', 'Mount the EFI system partition for boot image updates'],
+  [/^fs\/efivarfs\/efivarfs$/, 'core', 'Read the EFI boot count variable to bless a successful update'],
+  [/^drivers\/pci\/controller\/vmd$/, 'core', 'Discover NVMe boot disks behind Intel VMD'],
+  [/^drivers\/virtio\/virtio(?:_ring|_pci(?:_modern_dev|_legacy_dev)?)?$/, 'core', 'Provide PCI transport for the virtual boot disk and wired network'],
   [/^drivers\/net\/(?:virtio_net|ethernet\/intel\/(?:e1000\/e1000|e1000e\/e1000e|igb\/igb|igc\/igc)|ethernet\/realtek\/r8169)$/, 'core', 'Common wired or virtual node network'],
   [/^(?:drivers\/net|net)\//, 'network', 'Additional network devices and protocol modules'],
   [/^(?:drivers\/(?:ata\/(?:ahci|libahci|libata)|nvme\/host\/(?:nvme|nvme-core)|block\/virtio_blk|scsi\/(?:sd_mod|scsi_mod|scsi_common|virtio_scsi)|usb\/storage\/(?:usb-storage|uas)|usb\/host\/(?:xhci-hcd|xhci-pci|xhci-plat-hcd))|fs\/(?:erofs\/erofs|ext4\/ext4|jbd2\/jbd2|mbcache))$/, 'core', 'Common UEFI boot and state storage or its filesystems'],
