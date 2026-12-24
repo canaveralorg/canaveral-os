@@ -974,7 +974,7 @@ test('native labs agree on the kernel, serial console, boot firmware and update 
   assert.equal(readFileSync(old, 'utf8'), 'stored release');
 });
 
-test('the A/B trial stages one release daemon in all three images and keeps the plain baseline', t => {
+test('the A/B trial stages one stripped release daemon in all three images and keeps the plain baseline', t => {
   const { dir, write } = fixture(t);
   const os = join(dir, 'os source');
   const work = join(dir, 'lab work');
@@ -995,7 +995,7 @@ test('the A/B trial stages one release daemon in all three images and keeps the 
   write('lab work/cargo/bin/cargo', [
     '#!/bin/sh', 'set -eu',
     'test "$PWD" = "$CANAVERAL_CORE_SRC"',
-    'test "$*" = "build --locked --release --target-dir $CANAVERAL_OS_WORK/target -p canaverald --bin canaverald"',
+    'test "$*" = "rustc --locked --release --target-dir $CANAVERAL_OS_WORK/target -p canaverald --bin canaverald -- -C strip=symbols"',
     'mkdir -p "$CANAVERAL_OS_WORK/target/release"',
     'echo daemon >> "$CANAVERAL_OS_WORK/target/release/canaverald"',
     'chmod +x "$CANAVERAL_OS_WORK/target/release/canaverald"',

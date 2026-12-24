@@ -94,8 +94,9 @@ vm() {
     toolchain
     # Pin all three releases to the same daemon. Keep the unmodified OS images
     # available for the size comparison, even after a failed build or boot.
-    (cd "$core" && "$CARGO_HOME/bin/cargo" build --locked --release \
-      --target-dir "$work/target" -p canaverald --bin canaverald)
+    # Strip symbols only from the daemon linked for the VM disk.
+    (cd "$core" && "$CARGO_HOME/bin/cargo" rustc --locked --release \
+      --target-dir "$work/target" -p canaverald --bin canaverald -- -C strip=symbols)
     export CANAVERAL_OS_DAEMON="$work/target/release/canaverald"
     export CANAVERAL_OS_WORK="$work/with-core"
     export CANAVERAL_OS_RELEASES="$CANAVERAL_OS_WORK/releases"
