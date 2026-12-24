@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { listInitrdPaths } from './initrd.mjs';
 import { reviewFirmware } from './firmware.mjs';
-import { kernelCopies, readDriverInventory, rootAllowlist, rootEntries } from './inventory.mjs';
+import { kernelCopies, matchPackagePaths, readDriverInventory, rootAllowlist, rootEntries } from './inventory.mjs';
+import { explainUpdateLibraries } from './update-libraries.mjs';
 
 function fileBytes(stat, path) {
   if (!stat.isFile() || !Number.isSafeInteger(stat.size) || stat.size <= 0) {
@@ -94,7 +95,7 @@ export function measureCore(rootImage, ukiPath, copyInitrd) {
   return { architecture: uki.architecture, root, uki, coreBytes: root.filesystemBytes + uki.bytes };
 }
 
-export function measureImage(rootImage, ukiPath, packs) {
+export function measureImage(rootImage, ukiPath, packs, inventory) {
   let initrdAllowlist;
   const core = measureCore(rootImage, ukiPath, initrd => { initrdAllowlist = listInitrdPaths(initrd); });
   const dir = mkdtempSync(join(tmpdir(), 'debian-os-image-'));
@@ -104,8 +105,13 @@ export function measureImage(rootImage, ukiPath, packs) {
     const entries = rootEntries(extracted);
     const packBytes = Object.fromEntries([...packs].map(([name, path]) => [name, fileBytes(statSync(path), path)]));
     const { driverSets } = readDriverInventory(extracted, entries);
-    return { ...core, packBytes, driverSets, firmwareReview: reviewFirmware(extracted, entries, driverSets),
+    const report = { ...core, packBytes, driverSets, firmwareReview: reviewFirmware(extracted, entries, driverSets),
       kernelCopies: kernelCopies(entries), rootAllowlist: rootAllowlist(entries), initrdAllowlist };
+    if (inventory !== undefined) {
+      report.packagePathMatches = matchPackagePaths(report, inventory);
+      explainUpdateLibraries(extracted, report, report.packagePathMatches.packages);
+    }
+    return report;
   } finally {
     // fsck.erofs may preserve restrictive directory modes. This scratch tree
     // is removed after inventory by the same Linux build account that made it.

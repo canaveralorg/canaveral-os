@@ -382,6 +382,76 @@ test('Linux modinfo reads firmware from a real module section without loading it
     ]);
   });
 
+test('only measured update helper dependencies with unique package paths get an update reason', t => {
+  const { write, run } = measureFixture(t);
+  const lib = '/usr/lib/aarch64-linux-gnu/';
+  const systemd = '/usr/lib/systemd/';
+  const pkg = (name, paths, architecture = 'arm64') =>
+    ({ name, architecture, version: '1', need: 'review', reason: 'needs evidence', stagedPaths: paths });
+  const packages = [
+    { ...pkg('systemd-container', [systemd + 'systemd-pull', systemd + 'systemd-sysupdate']), need: 'update' },
+    pkg('libcurl4t64', [lib + 'libcurl.so.4', lib + 'libcurl.so.4.8.0']),
+    pkg('libnghttp2-14', [lib + 'libnghttp2.so.14']),
+    pkg('shared', [lib + 'libshared.so.1']), pkg('also-shared', [lib + 'libshared.so.1']),
+    pkg('outside', [lib + 'liboutside.so.1']), pkg('removed', [lib + 'libremoved.so.1']),
+    pkg('unused', [lib + 'libunused.so.1']), pkg('foreign', [lib + 'libforeign.so.1'], 'amd64'),
+    pkg('wrong-elf', [lib + 'libwrong.so.1']), pkg('unreadable', [lib + 'libunreadable.so.1']),
+    pkg('text-file', [lib + 'libtext.so.1']), pkg('truncated', [lib + 'libshort.so.1']),
+    { ...pkg('libc6', [lib + 'libc.so.6']), need: 'start', reason: 'core' },
+  ];
+  const inventory = write('inventory.json', JSON.stringify({ packages }));
+  const elf = Buffer.alloc(64);
+  elf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]); // ELF64, little-endian
+  elf.writeUInt16LE(3, 16); // ET_DYN
+  elf.writeUInt16LE(183, 18); // EM_AARCH64
+  const pull = write('tree' + systemd + 'systemd-pull', elf, 0o755);
+  write('tree' + systemd + 'systemd-sysupdate', elf, 0o755);
+  const curl = write('tree' + lib + 'libcurl.so.4.8.0', elf);
+  symlinkSync('libcurl.so.4.8.0', join(dirname(curl), 'libcurl.so.4'));
+  symlinkSync('/outside', join(dirname(curl), 'liboutside.so.1'));
+  for (const name of ['nghttp2.so.14', 'shared.so.1', 'unused.so.1', 'foreign.so.1',
+    'wrong.so.1', 'unreadable.so.1', 'c.so.6']) write('tree' + lib + 'lib' + name, elf);
+  write('tree' + lib + 'libtext.so.1', 'ordinary text'.repeat(8));
+  write('tree' + lib + 'libshort.so.1', elf.subarray(0, 20));
+  const skipped = write('unexpected-inspections');
+  write('bin/objdump', `#!/bin/sh
+[ "$1" = -p ] || exit 1
+case "\${2##*/}" in
+  libtext.so.1|libshort.so.1) echo "$2" >> "$FIXTURE_DIR/unexpected-inspections" ;;
+  libwrong.so.1) echo "$2: file format elf64-x86-64"; exit 0 ;;
+esac
+echo "$2: file format elf64-littleaarch64"
+case "\${2##*/}" in
+  systemd-pull)
+    for name in curl.so.4 shared.so.1 outside.so.1 removed.so.1 foreign.so.1 wrong.so.1 unreadable.so.1 text.so.1 short.so.1 c.so.6; do
+      echo "  NEEDED     lib$name"
+    done ;;
+  libcurl.so.4.8.0) echo '  NEEDED     libnghttp2.so.14' ;;
+  libnghttp2.so.14) echo '  NEEDED     libcurl.so.4' ;;
+  libunreadable.so.1) exit 1 ;;
+esac
+`, 0o755);
+  function measure() {
+    const result = run(compress(cpio([['init', Buffer.alloc(0)]])), ['init'], '--inventory', inventory);
+    // Attributing a package must never allow its files through the image policy.
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /Unlisted root path/);
+    return JSON.parse(result.stdout).packagePathMatches.packages;
+  }
+  const matched = measure();
+  assert.equal(readFileSync(skipped, 'utf8'), '', 'only ELF inputs can reach objdump');
+  const reasons = matched.filter(pkg => pkg.need === 'update');
+  assert.deepEqual(reasons.map(pkg => pkg.name), ['systemd-container', 'libcurl4t64', 'libnghttp2-14']);
+  assert.match(reasons[2].reason, /systemd-pull.*libcurl[.]so[.]4.*libnghttp2[.]so[.]14/);
+  assert.equal(matched.find(pkg => pkg.name === 'libc6').reason, 'core');
+  const foreign = Buffer.from(elf);
+  foreign.writeUInt16LE(62, 18); // EM_X86_64 in an ARM64 image
+  writeFileSync(pull, foreign);
+  assert.deepEqual(measure().map(pkg => pkg.need), packages.map(pkg => pkg.need));
+  rmSync(pull);
+  assert.deepEqual(measure().map(pkg => pkg.need), packages.map(pkg => pkg.need));
+});
+
 test('the measured root separates matching package paths, shared files and missing lists', t => {
   const { dir, write } = fixture(t);
   write('usr/lib/modules/6.12/modules.builtin', 'kernel/fs/ext4/ext4.ko\n');
@@ -912,6 +982,7 @@ test('the A/B trial stages one release daemon in all three images and keeps the 
   for (const name of ['lab/build.sh', 'lab/lib.sh', 'lab/check-core-programs.sh', 'lab/omit-root-kernel.sh',
     'lab/check-core-size.mjs', 'tools/build/debian-os/image.mjs', 'tools/build/debian-os/initrd.mjs',
     'tools/build/debian-os/inventory.mjs', 'tools/build/debian-os/firmware.mjs',
+    'tools/build/debian-os/update-libraries.mjs',
     'mkosi.conf', 'mkosi.extra/usr/lib/canaveral-os/health',
     'mkosi.profiles/dev/mkosi.extra/usr/lib/sysusers.d/canaveral-core.conf']) {
     write('os source/' + name, readFileSync(new URL('../../' + name, import.meta.url)));

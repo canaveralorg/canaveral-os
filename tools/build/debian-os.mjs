@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { measureImage, validateImage } from './debian-os/image.mjs';
-import { matchPackagePaths, readInventory } from './debian-os/inventory.mjs';
+import { readInventory } from './debian-os/inventory.mjs';
 
 const usage = `Usage:
   node tools/build/debian-os.mjs inventory STAGED_DEBIAN_ROOT
@@ -18,6 +18,8 @@ and soft dependencies before trimming. Shared helpers count in each pack
 that needs them. moduleBytes counts the files, while packBytes measures
 the supplied pack artifacts.
 Measure uses fsck.erofs and kmod's modinfo on the Linux build host.
+With --inventory, objdump identifies library chains for systemd-pull.
+Inconclusive matches stay in review. The image's programs are never run.
 firmwareReview lists declarations from loadable candidate modules by release
 and group. Matches are root paths only. Links are not followed. An empty
 list means no literal match and null means an unexpanded pattern.
@@ -44,10 +46,8 @@ try {
       if (!match || packs.has(match[1])) throw new Error(`Invalid or duplicate pack: ${pack}`);
       packs.set(match[1], resolve(match[2]));
     }
-    const report = measureImage(resolve(args[0]), resolve(args[1]), packs);
-    if (values.inventory !== undefined) {
-      report.packagePathMatches = matchPackagePaths(report, JSON.parse(readFileSync(values.inventory, 'utf8')));
-    }
+    const inventory = values.inventory === undefined ? undefined : JSON.parse(readFileSync(values.inventory, 'utf8'));
+    const report = measureImage(resolve(args[0]), resolve(args[1]), packs, inventory);
     console.log(JSON.stringify(report, null, 2));
     if (values.policy) {
       const errors = validateImage(report, JSON.parse(readFileSync(values.policy, 'utf8')));
