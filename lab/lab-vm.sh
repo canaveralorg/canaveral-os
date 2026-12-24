@@ -15,7 +15,7 @@ provision() {
     apt-get update -qq
     apt-get install -y -qq mkosi qemu-system-arm qemu-efi-aarch64 \
       systemd-boot systemd-boot-efi systemd-ukify systemd-repart \
-      dosfstools mtools erofs-utils busybox-static socat rsync \
+      dosfstools mtools erofs-utils kmod busybox-static socat rsync \
       systemd-container curl jq nodejs zstd build-essential ca-certificates \
       file wget cpio unzip bc git patch perl gawk libssl-dev \
       python3 python3-pyelftools qemu-system-x86 ovmf >/dev/null

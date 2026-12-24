@@ -247,8 +247,7 @@ function measureFixture(t) {
   write('tree/etc/config', 'config');
   symlinkSync('example', join(dirname(binary), 'alias'));
   const allowlist = rootAllowlist(rootEntries(join(dir, 'tree')));
-  // Only EROFS extraction uses a host-tool stand-in. The UKI parser and
-  // initrd listing read the fixture bytes written by the test.
+  // The UKI parser and initrd listing read the fixture bytes directly.
   write('bin/fsck.erofs', `#!/bin/sh
 [ "$5" = "$FIXTURE_DIR/slot.raw" ] || exit 3
 cp -R "$FIXTURE_DIR/tree" "\${1#--extract=}"
@@ -274,6 +273,10 @@ test('measurement uses the final root module index even without dpkg metadata', 
   write(`${base}/${driver}`, 'wifi');
   write(`${base}/${helper}`, 'rf');
   write(`${base}/modules.dep`, `${driver}: ${helper}\n${helper}:\n`);
+  write('bin/modinfo', `#!/bin/sh
+shift
+for file do printf 'filename:       %s\\0name=fixture\\0' "$file"; done
+`, 0o755);
   const result = run(compress(cpio([['./init', Buffer.from('init')]])), ['init']);
   // The fixture's original policy also has to reject the newly added files.
   assert.equal(result.status, 1, result.stderr);
@@ -283,7 +286,101 @@ test('measurement uses the final root module index even without dpkg metadata', 
     release: '6.12', group: 'wifi', modules: [driver, helper], moduleBytes: 6, issues: [],
   });
   assert.deepEqual(measured.packBytes, { wifi: 4 });
+  assert.deepEqual(measured.firmwareReview, []);
 });
+
+test('measurement ties firmware declarations to each candidate set and kernel without following links', t => {
+  const { write, run } = measureFixture(t);
+  const wired = 'kernel/drivers/net/ethernet/realtek/r8169.ko.xz';
+  const wifi = 'kernel/drivers/net/wireless/fixture.ko.zst';
+  const helper = 'kernel/lib/helper.ko';
+  const disk = 'kernel/drivers/scsi/fixture_disk.ko';
+  const base = 'tree/usr/lib/modules';
+  write(`${base}/6.12/${wired}`, 'ethernet');
+  write(`${base}/6.12/${wifi}`, 'wifi');
+  write(`${base}/6.12/${disk}`, 'storage');
+  write(`${base}/6.12/${helper}`, 'support');
+  write(`${base}/6.12/kernel/drivers/gpu/excluded.ko`, 'excluded');
+  write(`${base}/6.12/modules.dep`, `${wired}:\n${wifi}: ${helper}\n${disk}: ${helper}\n${helper}:\n`);
+  write(`${base}/6.13/${wired}`, 'newer');
+  write(`${base}/6.13/modules.dep`, `${wired}:\n`);
+  write('tree/usr/lib/firmware/rtl/nic.bin', 'realtek');
+  write('tree/usr/lib/firmware/6.13/next.bin.zst', 'compressed');
+  write('tree/usr/lib/firmware/wifi/match.bin', 'wildcard');
+  const path = write('tree/usr/lib/firmware/device.bin', 'shared');
+  symlinkSync('/outside/the/image', join(dirname(path), 'alias.bin'));
+  write('bin/modinfo', `#!/bin/sh
+set -eu
+test "$1" = -0
+shift
+for file do
+  printf 'filename:       %s\\0' "$file"
+  case "$file" in
+    */6.12/*/r8169.ko.xz) printf 'firmware=rtl/nic.bin\\0firmware=rtl/nic.bin\\0' ;;
+    */6.13/*/r8169.ko.xz) printf 'firmware=next.bin\\0' ;;
+    */fixture.ko.zst) printf 'firmware=wifi/*.bin\\0firmware=alias.bin\\0firmware=device.bin\\0' ;;
+    */helper.ko) printf 'firmware=device.bin\\0' ;;
+    */fixture_disk.ko) printf 'firmware=missing.bin\\0' ;;
+    *) exit 5 ;;
+  esac
+done
+`, 0o755);
+  const result = run(compress(cpio([['init', Buffer.from('init')]])), ['init']);
+  assert.match(result.stderr, /Unlisted root path/);
+  const { firmwareReview } = JSON.parse(result.stdout);
+  const requests = (release, group) => firmwareReview.filter(r => r.release === release && r.group === group)
+    .map(({ name, modules, matches }) => [name, modules, matches?.map(m => [m.path, m.bytes ?? m.target]) ?? null]);
+  assert.deepEqual(requests('6.12', 'core'), [['rtl/nic.bin', [wired], [['/usr/lib/firmware/rtl/nic.bin', 7]]]]);
+  assert.deepEqual(requests('6.13', 'core'), [['next.bin', [wired], [['/usr/lib/firmware/6.13/next.bin.zst', 10]]]]);
+  assert.deepEqual(requests('6.12', 'wifi'), [
+    ['alias.bin', [wifi], [['/usr/lib/firmware/alias.bin', '/outside/the/image']]],
+    ['device.bin', [wifi, helper], [['/usr/lib/firmware/device.bin', 6]]],
+    ['wifi/*.bin', [wifi], null],
+  ]);
+  assert.deepEqual(requests('6.12', 'storage'), [
+    ['device.bin', [helper], [['/usr/lib/firmware/device.bin', 6]]],
+    ['missing.bin', [disk], []],
+  ]);
+});
+
+test('measurement refuses incomplete module metadata and never inspects a linked module', t => {
+  const { write, run } = measureFixture(t);
+  const base = 'tree/lib/modules/6.12/kernel/drivers/net';
+  const file = write(`${base}/virtio_net.ko`, 'net');
+  const initrd = compress(cpio([['init', Buffer.from('init')]]));
+  for (const [output, error] of [
+    ['filename:       %s', /Incomplete modinfo output/],
+    ['filename:       wrong\\0', /Unexpected modinfo filename/],
+    ['firmware=wrong.bin\\0', /Malformed modinfo firmware record/],
+  ]) {
+    write('bin/modinfo', `#!/bin/sh\nprintf '${output}' "$2"\n`, 0o755);
+    const result = run(initrd, ['init']);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, error);
+    assert.equal(result.stdout, '');
+  }
+  symlinkSync('/outside/the/image', join(dirname(file), 'network.ko'));
+  const linked = run(initrd, ['init']);
+  assert.match(linked.stderr, /Expected one regular module file: .*network\.ko/);
+  assert.equal(linked.stdout, '');
+});
+
+test('Linux modinfo reads firmware from a real module section without loading it',
+  { skip: process.platform !== 'linux' && 'requires the Linux builder' }, t => {
+    const { write, run } = measureFixture(t);
+    const module = 'kernel/drivers/net/virtio_net.ko';
+    const path = write(`tree/usr/lib/modules/6.12/${module}`);
+    const compiled = spawnSync('cc', ['-x', 'c', '-c', '-o', path, '-'], {
+      input: 'const char fw[] __attribute__((section(".modinfo"))) = "firmware=chip.bin";',
+      encoding: 'utf8',
+    });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    const result = run(compress(cpio([['init', Buffer.from('init')]])), ['init']);
+    assert.match(result.stderr, /Unlisted root path/);
+    assert.deepEqual(JSON.parse(result.stdout).firmwareReview, [
+      { release: '6.12', group: 'core', name: 'chip.bin', modules: [module], matches: [] },
+    ]);
+  });
 
 test('the measured root separates matching package paths, shared files and missing lists', t => {
   const { dir, write } = fixture(t);
@@ -774,7 +871,7 @@ test('the A/B trial stages one release daemon in all three images and keeps the 
   const core = join(dir, 'core source');
   for (const name of ['lab/build.sh', 'lab/lib.sh', 'lab/check-core-programs.sh', 'lab/omit-root-kernel.sh',
     'lab/check-core-size.mjs', 'tools/build/debian-os/image.mjs', 'tools/build/debian-os/initrd.mjs',
-    'tools/build/debian-os/inventory.mjs',
+    'tools/build/debian-os/inventory.mjs', 'tools/build/debian-os/firmware.mjs',
     'mkosi.conf', 'mkosi.extra/usr/lib/canaveral-os/health',
     'mkosi.profiles/dev/mkosi.extra/usr/lib/sysusers.d/canaveral-core.conf']) {
     write('os source/' + name, readFileSync(new URL('../../' + name, import.meta.url)));
