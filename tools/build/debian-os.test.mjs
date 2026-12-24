@@ -92,7 +92,7 @@ test('inventories installed Debian packages, built-ins, packs, firmware and modu
     packageRecord('removed-package', 'deinstall ok config-files')].join('\n\n'));
   const modules = 'usr/lib/modules/6.12.63';
   const virtio = 'kernel/drivers/net/virtio_net.ko.xz';
-  const dependency = 'kernel/drivers/virtio/virtio.ko.xz';
+  const dependency = 'kernel/drivers/net/net_failover.ko.xz';
   const files = [virtio, dependency, 'kernel/drivers/net/wireless/intel/iwlwifi/iwlwifi.ko.zst',
     'kernel/drivers/net/ethernet/mellanox/mlx5/core/mlx5_core.ko', 'kernel/drivers/ufs/core/ufshcd-core.ko.gz',
     'kernel/drivers/net/can/vcan.ko'];
@@ -110,13 +110,71 @@ test('inventories installed Debian packages, built-ins, packs, firmware and modu
   });
   assert.match(inventory.packages.find(pkg => pkg.name === 'systemd-container').reason, /systemd-sysupdate/);
   const groups = new Map(inventory.drivers.map(driver => [driver.module, driver.group]));
-  assert.deepEqual(files.map(path => groups.get(path)), ['core', 'review', 'wifi', 'network', 'storage', 'excluded']);
+  assert.deepEqual(files.map(path => groups.get(path)), ['core', 'network', 'wifi', 'network', 'storage', 'excluded']);
   assert.ok(inventory.drivers.some(driver => driver.builtIn && driver.group === 'core'));
-  assert.deepEqual(inventory.dependencyReview, [{ release: '6.12.63', module: virtio, dependency, group: 'review' }]);
+  assert.deepEqual(inventory.dependencyReview, [{ release: '6.12.63', module: virtio, dependency, group: 'network' }]);
   assert.equal(inventory.firmware[0].bytes, 8);
   assert.equal(inventory.initrds[0].bytes, 14);
   assert.equal(inventory.kernels[0].bytes, 6);
   assert.equal(inventory.drivers.length, files.length + 1);
+});
+
+test('reserves the EFI update filesystem, its default character tables and boot transports for the core', t => {
+  const { dir, write } = fixture(t);
+  write('var/lib/dpkg/status', packageRecord('systemd'));
+  const modules = 'usr/lib/modules/6.12';
+  const esp = ['fs/fat/fat', 'fs/fat/vfat', 'fs/nls/nls_ascii', 'fs/nls/nls_cp437', 'fs/efivarfs/efivarfs'];
+  const boot = [...esp, 'drivers/pci/controller/vmd'];
+  const builtin = ['fs/nls/nls_base', 'drivers/virtio/virtio', 'drivers/virtio/virtio_ring',
+    'drivers/virtio/virtio_pci', 'drivers/virtio/virtio_pci_modern_dev', 'drivers/virtio/virtio_pci_legacy_dev'];
+  for (const name of [...boot, 'fs/fat/msdos', 'fs/nls/nls_cp850', 'drivers/virtio/virtio_balloon']) {
+    write(`${modules}/kernel/${name}.ko.xz`, 'driver');
+  }
+  write(`${modules}/modules.builtin`, builtin.map(name => `kernel/${name}.ko`).join('\n'));
+  const { drivers } = readInventory(dir);
+  const core = drivers.filter(d => d.group === 'core');
+  assert.deepEqual(core.filter(d => !d.builtIn).map(d => d.module).sort(), boot.map(name => `kernel/${name}.ko.xz`).sort());
+  assert.deepEqual(core.filter(d => d.builtIn).map(d => d.module).sort(), builtin.map(name => `kernel/${name}.ko`).sort());
+});
+
+test('driver sets include hard dependencies once per pack and never mix kernel releases', t => {
+  const { dir, write } = fixture(t);
+  write('var/lib/dpkg/status', packageRecord('systemd'));
+  const base = 'usr/lib/modules/6.12';
+  const boot = 'kernel/drivers/net/virtio_net.ko.xz';
+  const failover = 'kernel/drivers/net/net_failover.ko.xz';
+  const builtin = 'kernel/drivers/virtio/virtio.ko';
+  const mesh = 'kernel/net/batman-adv/batman-adv.ko';
+  const wifi = 'kernel/net/wireless/cfg80211.ko.xz';
+  const helper = 'kernel/lib/helper.ko.zst';
+  const controller = 'kernel/drivers/mmc/core/mmc_core.ko.xz';
+  const excluded = 'kernel/drivers/gpu/display.ko';
+  const missing = 'kernel/lib/not-here.ko';
+  for (const file of [boot, failover, mesh, wifi, helper, controller, excluded]) write(`${base}/${file}`, 'ko');
+  write(`${base}/modules.builtin`, builtin);
+  write(`${base}/modules.dep`, [
+    `${boot}: ${failover} ${builtin}`, `${failover}:`,
+    `${mesh}: ${wifi} ${helper} ${failover}`, `${wifi}: ${helper}`, `${helper}: ${wifi}`,
+    `${controller}: ${excluded} ${missing}`, `${excluded}:`,
+  ].join('\n'));
+  write(`usr/lib/modules/6.13/${missing}`, 'different kernel');
+  write(`usr/lib/modules/6.13/${controller}`, 'disk');
+  const { driverSets } = readInventory(dir);
+  const set = (group, release = '6.12') => driverSets.find(s => s.group === group && s.release === release);
+  assert.deepEqual(set('core').modules, [boot, failover].sort());
+  assert.deepEqual(set('network').modules, [mesh, wifi, helper].sort());
+  assert.equal(set('network').moduleBytes, 6);
+  assert.deepEqual(set('wifi').modules, [wifi, helper].sort());
+  assert.deepEqual(set('wifi').issues, []);
+  assert.deepEqual(set('storage').modules, [controller]);
+  assert.deepEqual(set('storage').issues, [
+    { module: controller, dependency: excluded, reason: 'excluded' },
+    { module: controller, dependency: missing, reason: 'missing' },
+  ]);
+  assert.deepEqual(set('storage', '6.13').issues, [{ module: controller, reason: 'unindexed' }]);
+  // A second row must not erase a dependency from the first.
+  write(`${base}/modules.dep`, `${mesh}: ${wifi}\n${mesh}:\n`);
+  assert.throws(() => readInventory(dir), /Duplicate modules[.]dep entry/);
 });
 
 test('reports soft dependencies of core drivers and their helpers in the same kernel release', t => {
@@ -207,6 +265,25 @@ cp -R "$FIXTURE_DIR/tree" "\${1#--extract=}"
   }
   return { write, run };
 }
+
+test('measurement uses the final root module index even without dpkg metadata', t => {
+  const { write, run } = measureFixture(t);
+  const base = 'tree/usr/lib/modules/6.12';
+  const driver = 'kernel/drivers/net/wireless/intel/iwlwifi.ko.xz';
+  const helper = 'kernel/net/rfkill/rfkill.ko.xz';
+  write(`${base}/${driver}`, 'wifi');
+  write(`${base}/${helper}`, 'rf');
+  write(`${base}/modules.dep`, `${driver}: ${helper}\n${helper}:\n`);
+  const result = run(compress(cpio([['./init', Buffer.from('init')]])), ['init']);
+  // The fixture's original policy also has to reject the newly added files.
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /Unlisted root path: .*modules[.]dep/);
+  const measured = JSON.parse(result.stdout);
+  assert.deepEqual(measured.driverSets.find(s => s.group === 'wifi'), {
+    release: '6.12', group: 'wifi', modules: [driver, helper], moduleBytes: 6, issues: [],
+  });
+  assert.deepEqual(measured.packBytes, { wifi: 4 });
+});
 
 test('the measured root separates matching package paths, shared files and missing lists', t => {
   const { dir, write } = fixture(t);
