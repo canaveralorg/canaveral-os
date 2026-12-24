@@ -103,7 +103,43 @@ export function rootEntries(root) {
   return entries;
 }
 
+// The immutable root loses dpkg's database. Capture the paths while both
+// the package lists and the staged tree are still available. A list is
+// evidence about paths, never a set of instructions to read those files.
+function capturePackagePaths(root, entries, packages) {
+  const tree = new Map(entries.map(entry => [entry.path, entry]));
+  const names = new Map();
+  for (const { name } of packages) names.set(name, (names.get(name) ?? 0) + 1);
+  for (const pkg of packages) {
+    const stem = `/var/lib/dpkg/info/${pkg.name}`;
+    const list = tree.get(`${stem}:${pkg.architecture}.list`) ??
+      (names.get(pkg.name) === 1 ? tree.get(`${stem}.list`) : undefined);
+    if (!list) {
+      pkg.stagedPaths = null;
+      continue;
+    }
+    if (list.type !== 'file') throw new Error(`Expected a regular dpkg file list: ${list.path}`);
+    const paths = new Set();
+    for (let path of readFileSync(join(root, list.path.slice(1)), 'utf8').split('\n')) {
+      // Older lists still use /lib or /bin on a merged /usr tree. Only
+      // translate an actual top-level alias recorded in this staging root.
+      const prefix = /^\/(bin|sbin|lib(?:32|64|x32)?)\//.exec(path)?.[1];
+      if (prefix) {
+        const target = tree.get(`/${prefix}`)?.target;
+        if (target === `usr/${prefix}` || target === `/usr/${prefix}`) path = `/usr${path}`;
+      }
+      const entry = tree.get(path);
+      if (entry && entry.type !== 'directory') paths.add(path);
+    }
+    pkg.stagedPaths = [...paths].sort();
+  }
+}
+
 export function readInventory(root) {
+  const entries = rootEntries(root);
+  if (!entries.some(entry => entry.path === '/var/lib/dpkg/status' && entry.type === 'file')) {
+    throw new Error('Expected a regular dpkg status file');
+  }
   const status = readFileSync(join(root, 'var/lib/dpkg/status'), 'utf8');
   // Debian control continuation lines start with whitespace. Only top-level
   // fields are relevant here, and removed packages can retain status records.
@@ -117,7 +153,7 @@ export function readInventory(root) {
   }).sort((a, b) => a.name.localeCompare(b.name) || a.architecture.localeCompare(b.architecture));
   if (!packages.length) throw new Error('No installed packages in dpkg status');
 
-  const entries = rootEntries(root);
+  capturePackagePaths(root, entries, packages);
   const drivers = [];
   const firmware = [];
   const initrds = [];
@@ -178,6 +214,39 @@ export function readInventory(root) {
 
 export function rootAllowlist(entries) {
   return entries.map(({ bytes, ...entry }) => entry);
+}
+
+// Report path matches only. Replacing a file in place does not prove which
+// package supplied its contents. Missing lists differ from zero matches.
+export function matchPackagePaths({ architecture, rootAllowlist }, inventory) {
+  const packages = inventory?.packages;
+  if (!Array.isArray(packages) || !packages.length) throw new Error('Expected a staged package inventory');
+  const matches = new Map();
+  const owners = new Map();
+  for (const { name, architecture: arch, version, need, reason, stagedPaths } of packages) {
+    if (![name, arch, version, need, reason].every(value => typeof value === 'string' && value) ||
+        (stagedPaths !== null && (!Array.isArray(stagedPaths) ||
+          !stagedPaths.every(path => typeof path === 'string' && path.startsWith('/'))))) {
+      throw new Error('Expected an inventory with staged package paths');
+    }
+    const key = `${name}:${arch}`;
+    if (matches.has(key)) throw new Error(`Duplicate package: ${key}`);
+    matches.set(key, { name, architecture: arch, version, need, reason, paths: stagedPaths === null ? null : [] });
+    for (const path of new Set(stagedPaths)) append(owners, path, key);
+  }
+  if (!packages.some(pkg => pkg.architecture === architecture)) {
+    throw new Error(`No staged packages for the measured architecture ${architecture}`);
+  }
+  const shared = [];
+  const unmatched = [];
+  for (const { path, type } of rootAllowlist) {
+    if (type === 'directory') continue;
+    const keys = owners.get(path);
+    if (!keys) unmatched.push(path);
+    else if (keys.length > 1) shared.push({ path, packages: keys });
+    else matches.get(keys[0]).paths.push(path);
+  }
+  return { packages: [...matches.values()], shared, unmatched };
 }
 
 export function kernelCopies(entries) {
