@@ -17,9 +17,13 @@ dependencies only. Review missing, excluded and unindexed modules, firmware
 and soft dependencies before trimming. Shared helpers count in each pack
 that needs them. moduleBytes counts the files, while packBytes measures
 the supplied pack artifacts.
-Measure uses fsck.erofs on the Linux build host and supports plain and zstd
-cpio initrds. Pass a reviewed policy to enforce root/initrd allowlists and
-core/initrd/per-pack byte limits.
+Measure uses fsck.erofs and kmod's modinfo on the Linux build host.
+firmwareReview lists declarations from loadable candidate modules by release
+and group. Matches are root paths only. Links are not followed. An empty
+list means no literal match and null means an unexpanded pattern.
+These declarations do not establish which files a device actually loads.
+The tool supports plain and zstd cpio initrds. Pass a reviewed policy to
+enforce root/initrd allowlists and core/initrd/per-pack byte limits.
 Use a separate policy for each architecture and daemon variant.`;
 
 try {
