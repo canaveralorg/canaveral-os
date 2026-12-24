@@ -160,16 +160,67 @@ export function readInventory(root) {
   if (!packages.length) throw new Error('No installed packages in dpkg status');
 
   capturePackagePaths(root, entries, packages);
+  const inventory = readDriverInventory(root, entries);
+  if (!inventory.drivers.length) throw new Error('No kernel modules or built-in module index in the root');
+  const firmware = entries.filter(({ path, type }) => type !== 'directory' && /^\/(?:usr\/)?lib\/firmware\//.test(path));
+  const initrds = entries.filter(({ path, type }) => type !== 'directory' && /^\/boot\/initrd(?:[.-]|$)/.test(path));
+  return { packages, ...inventory, firmware, initrds, kernels: kernelCopies(entries) };
+}
+
+// Evaluate each pack against the core. Keep a shared helper in every
+// candidate set that needs it, without counting it twice in the same set.
+// Built-ins are already in the kernel. These are module bytes, not pack sizes.
+function driverSets(drivers, edges) {
+  const kernels = new Map();
+  for (const driver of drivers) {
+    if (!kernels.has(driver.release)) kernels.set(driver.release, new Map());
+    kernels.get(driver.release).set(driver.module, driver);
+  }
+  const result = [];
+  for (const [release, available] of kernels) {
+    const core = new Set();
+    for (const group of ['core', 'network', 'storage', 'wifi']) {
+      const selected = group === 'core' ? core : new Set();
+      for (const driver of available.values()) {
+        if (driver.group === group && !driver.builtIn && !core.has(driver.module)) selected.add(driver.module);
+      }
+      if (!selected.size) continue;
+      const issues = [];
+      let moduleBytes = 0;
+      // Set iteration visits newly added dependencies and terminates on cycles.
+      for (const module of selected) {
+        const { bytes } = available.get(module);
+        moduleBytes = bytes === null || moduleBytes === null ? null : moduleBytes + bytes;
+        const dependencies = edges.get(`${release}/${module}`);
+        if (!dependencies) {
+          issues.push({ module, reason: 'unindexed' });
+          continue;
+        }
+        for (const dependency of dependencies) {
+          const target = available.get(dependency);
+          if (target?.builtIn || core.has(dependency)) continue;
+          if (!target || target.group === 'excluded') {
+            issues.push({ module, dependency, reason: target ? 'excluded' : 'missing' });
+            continue;
+          }
+          selected.add(dependency);
+        }
+      }
+      result.push({ release, group, modules: [...selected].sort(), moduleBytes, issues });
+    }
+  }
+  return result;
+}
+
+// mkosi may regenerate modules.dep after the staged package capture. Also
+// read the final root during measurement, without requiring the dpkg database.
+export function readDriverInventory(root, entries) {
   const drivers = [];
-  const firmware = [];
-  const initrds = [];
   const dependencies = [];
   const requests = [];
   const aliases = new Map();
   for (const entry of entries) {
     const { path, type } = entry;
-    if (type !== 'directory' && /^\/(?:usr\/)?lib\/firmware\//.test(path)) firmware.push(entry);
-    if (type !== 'directory' && /^\/boot\/initrd(?:[.-]|$)/.test(path)) initrds.push(entry);
     const match = modulePath.exec(path);
     if (!match || type === 'directory') continue;
     const [, release, module] = match;
@@ -199,21 +250,27 @@ export function readInventory(root) {
       }
     }
   }
-  if (!drivers.length) throw new Error('No kernel modules or built-in module index in the root');
-
   // Surface crossings for review. A core module cannot use a dependency that
   // disappears into a pack. Soft dependencies are separate from required ones.
   const groups = new Map(drivers.map(({ release, module, group }) => [`${release}/${module}`, group]));
-  const dependencyReview = dependencies.flatMap(({ release, lines }) => lines.flatMap(line => {
-    const [module, list] = line.split(':');
-    if (list === undefined) throw new Error(`Malformed modules.dep entry: ${line}`);
-    if (groups.get(`${release}/${module}`) !== 'core') return [];
-    return list.trim().split(/\s+/).filter(Boolean).flatMap(dependency => {
-      const group = groups.get(`${release}/${dependency}`) ?? 'missing';
-      return group === 'core' ? [] : [{ release, module, dependency, group }];
-    });
-  }));
-  return { packages, drivers, firmware, initrds, kernels: kernelCopies(entries),
+  const edges = new Map();
+  const dependencyReview = [];
+  for (const { release, lines } of dependencies) {
+    for (const line of lines) {
+      const [module, list] = line.split(':');
+      if (list === undefined) throw new Error(`Malformed modules.dep entry: ${line}`);
+      const key = `${release}/${module}`;
+      const required = list.trim().split(/\s+/).filter(Boolean);
+      if (edges.has(key)) throw new Error(`Duplicate modules.dep entry: ${key}`);
+      edges.set(key, required);
+      if (groups.get(key) !== 'core') continue;
+      for (const dependency of required) {
+        const group = groups.get(`${release}/${dependency}`) ?? 'missing';
+        if (group !== 'core') dependencyReview.push({ release, module, dependency, group });
+      }
+    }
+  }
+  return { drivers, driverSets: driverSets(drivers, edges),
     dependencyIndexes: dependencies.map(({ release }) => release), dependencyReview,
     softDependencyReview: reviewSoftDependencies(drivers, dependencyReview, requests, aliases) };
 }

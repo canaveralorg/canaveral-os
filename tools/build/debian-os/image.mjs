@@ -3,7 +3,7 @@ import { closeSync, fstatSync, mkdtempSync, openSync, readSync, rmSync, statSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { listInitrdPaths } from './initrd.mjs';
-import { kernelCopies, rootAllowlist, rootEntries } from './inventory.mjs';
+import { kernelCopies, readDriverInventory, rootAllowlist, rootEntries } from './inventory.mjs';
 
 function fileBytes(stat, path) {
   if (!stat.isFile() || !Number.isSafeInteger(stat.size) || stat.size <= 0) {
@@ -102,7 +102,8 @@ export function measureImage(rootImage, ukiPath, packs) {
     execFileSync('fsck.erofs', [`--extract=${extracted}`, '--no-preserve-owner', '--preserve-perms', '--', rootImage]);
     const entries = rootEntries(extracted);
     const packBytes = Object.fromEntries([...packs].map(([name, path]) => [name, fileBytes(statSync(path), path)]));
-    return { ...core, packBytes,
+    const { driverSets } = readDriverInventory(extracted, entries);
+    return { ...core, packBytes, driverSets,
       kernelCopies: kernelCopies(entries), rootAllowlist: rootAllowlist(entries), initrdAllowlist };
   } finally {
     // fsck.erofs may preserve restrictive directory modes. This scratch tree

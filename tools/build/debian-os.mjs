@@ -12,6 +12,11 @@ Capture inventory before pruning Debian's package database and kernel modules.
 Use --inventory with the same build to compare package paths with measured
 root files and symlinks. Null paths mean the package list was unavailable.
 Shared paths are separate. A match does not verify file contents.
+Both reports list driverSets by kernel release. These candidates follow hard
+dependencies only. Review missing, excluded and unindexed modules, firmware
+and soft dependencies before trimming. Shared helpers count in each pack
+that needs them. moduleBytes counts the files, while packBytes measures
+the supplied pack artifacts.
 Measure uses fsck.erofs on the Linux build host and supports plain and zstd
 cpio initrds. Pass a reviewed policy to enforce root/initrd allowlists and
 core/initrd/per-pack byte limits.
