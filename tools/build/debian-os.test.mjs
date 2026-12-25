@@ -1055,10 +1055,11 @@ test('the daemon trial cannot pass on a plain OS success after install, update o
     ...[1, 2, 2].map(n => 'canaveral-health: OK release ' + n + ' with canaverald')]);
 });
 
-test('the core probe requires both a live daemon and a running state store', t => {
+test('the core probe checks the installed role before blessing a boot', t => {
   const { dir, write } = fixture(t);
   const probe = readFileSync(new URL('../../mkosi.extra/usr/lib/canaveral-os/health', import.meta.url), 'utf8')
     .replace('. /usr/lib/os-release', 'IMAGE_VERSION=2')
+    .replaceAll('/var/lib/canaveral-core', './state')
     .replaceAll('>/dev/console', '>&1')
     .replace('/usr/lib/canaveral-os/break-health', './break-health');
   write('health', probe);
@@ -1070,16 +1071,38 @@ test('the core probe requires both a live daemon and a running state store', t =
   write('systemd-run', [
     '#!/bin/sh', 'set -eu',
     'test "$*" = "--quiet --wait --pipe --collect --uid=canaveral-core /usr/lib/canaveral-core/canaverald --output json status --local --system"',
-    'echo "$STATUS"',
+    'echo "$STATUS"', 'exit "$RESULT"',
   ].join('\n'), 0o755);
-  for (const [daemonRunning, raftRunning] of [[true, true], [false, true], [true, false]]) {
-    const status = JSON.stringify({ daemonRunning, raftRunning });
+  function expectBoot(status, healthy, result = 0) {
     const check = spawnSync('sh', ['health'], { cwd: dir, encoding: 'utf8',
-      env: { CANAVERAL_HEALTH_CORE: '1', PATH: dir + ':' + process.env.PATH, STATUS: status } });
-    const healthy = daemonRunning && raftRunning;
-    assert.equal(check.status, healthy ? 0 : 1, check.stderr);
+      env: { CANAVERAL_HEALTH_CORE: '1', PATH: dir + ':' + process.env.PATH,
+        STATUS: JSON.stringify(status), RESULT: String(result) } });
+    assert.equal(check.status, healthy ? 0 : 1, check.stderr || JSON.stringify(status));
     assert.equal(check.stdout, healthy
       ? 'canaveral-health: OK release 2 with canaverald\n'
-      : 'canaveral-health: FAIL: canaverald is not running\n');
+      : 'canaveral-health: FAIL: canaverald did not reach its installed role\n');
   }
+  const control = { daemonRunning: true, storePresent: true, raftRunning: true };
+  const worker = { daemonRunning: true, storePresent: false, raftRunning: null, memberRunning: true };
+  expectBoot(control, true);
+  expectBoot({ ...control, daemonRunning: false }, false);
+  expectBoot({ ...control, storePresent: false }, false);
+  expectBoot({ ...control, memberRunning: true }, false);
+  expectBoot({ ...control, raftRunning: false }, false);
+  expectBoot(worker, false);
+
+  write('state/node-enrolment.json');
+  expectBoot(worker, true);
+  expectBoot(control, false);
+  expectBoot({ ...worker, memberRunning: undefined }, false);
+  expectBoot({ ...worker, daemonRunning: false }, false);
+  expectBoot({ ...worker, storePresent: true }, false);
+  expectBoot({ ...worker, raftRunning: true }, false);
+  expectBoot(worker, false, 1);
+
+  // An enrolled control replica has both records and still needs Raft.
+  write('state/replica-bootstrap.json');
+  expectBoot(worker, false);
+  expectBoot(control, true);
+  expectBoot({ ...control, raftRunning: false }, false);
 });
