@@ -1055,6 +1055,14 @@ test('the daemon trial cannot pass on a plain OS success after install, update o
     ...[1, 2, 2].map(n => 'canaveral-health: OK release ' + n + ' with canaverald')]);
 });
 
+test('default Ethernet DHCPv4 identity survives a transient machine ID', () => {
+  const file = new URL('../../mkosi.extra/usr/lib/systemd/network/80-canaveral-dhcp.network', import.meta.url);
+  const network = readFileSync(file, 'utf8');
+  const sections = network.split(/^(?=\[)/m);
+  assert.match(sections.find(s => s.startsWith('[Network]')) ?? '', /^DHCP=yes$/m);
+  assert.match(sections.find(s => s.startsWith('[DHCPv4]')) ?? '', /^ClientIdentifier=mac$/m);
+});
+
 test('the core probe checks the installed role before blessing a boot', t => {
   const { dir, write } = fixture(t);
   const probe = readFileSync(new URL('../../mkosi.extra/usr/lib/canaveral-os/health', import.meta.url), 'utf8')
