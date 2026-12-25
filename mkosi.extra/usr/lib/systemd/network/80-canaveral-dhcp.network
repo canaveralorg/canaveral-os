@@ -3,3 +3,8 @@ Type=ether
 
 [Network]
 DHCP=yes
+
+[DHCPv4]
+# A read-only /etc can give each cold boot a new machine ID. Keep the
+# same lease identity on the same Ethernet adapter.
+ClientIdentifier=mac

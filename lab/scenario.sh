@@ -20,8 +20,16 @@ rm -rf "$dir" "$work/mirror"; mkdir -p "$dir"
 node_install "$node"
 mirror_start
 
+# The lab has one Ethernet adapter. Check the actual DHCPv4 client ID on
+# each boot, even when the server would happily hand out another address.
+check_lease() {
+  run '(set -- /sys/class/net/e*; [ "$#" = 1 ] && id=$(cat "$1/ifindex") && mac=$(tr -d : <"$1/address") && [ "${#mac}" = 12 ] && grep -iqx "CLIENTID=01$mac" "/run/systemd/netif/leases/$id")' >/dev/null ||
+    die "the DHCPv4 lease does not identify the lab Ethernet adapter"
+}
+
 step "1. install and boot release 1"
 node_start "$node"; booted 1 0
+check_lease
 out=$(run "grep IMAGE_VERSION /usr/lib/os-release; findmnt -n -o PARTLABEL /; findmnt -n -o PARTLABEL /var; findmnt -n -o OPTIONS / | tr , '\n' | grep -x ro; echo timers: \$(systemctl show -P UnitFileState systemd-sysupdate.timer systemd-sysupdate-reboot.timer | sort -u); ls /efi/EFI/Linux")
 echo "$out"
 expect "release 1 runs" "$out" 'IMAGE_VERSION="1"'
@@ -41,6 +49,7 @@ expect "release 2 staged with 3 tries" "$out" 'canaveral_2+3-0\.efi'
 reboot_node; off=$reboot_off
 booted 2 "$off"
 blessed 2
+check_lease
 out=$(run "grep IMAGE_VERSION /usr/lib/os-release; findmnt -n -o PARTLABEL /; ls /efi/EFI/Linux; cat /var/lib/canaveral-marker")
 echo "$out"
 expect "release 2 runs" "$out" 'IMAGE_VERSION="2"'
@@ -57,6 +66,7 @@ reboot_node; off=$reboot_off
 node_wait "$node" "canaveral-health: FAIL" "$off" 900 || die "release 3 never ran its probe"
 echo "release 3 failed its probe; waiting for its tries to run out"
 booted 2 "$off"
+check_lease
 log=$(node_log "$node" "$off")
 boots=$(printf '%s\n' "$log" | grep -a -c "Kernel command line: root=PARTLABEL=canaveral_3 " || true)
 fails=$(printf '%s\n' "$log" | grep -a -c "canaveral-health: FAIL" || true)

@@ -12,21 +12,35 @@ findmnt -n -o OPTIONS / | grep -qw ro || fail "root is writable"
 [ "$(findmnt -n -o PARTLABEL /var)" = "canaveral-var" ] || fail "/var is not the state partition"
 [ -e /usr/lib/canaveral-os/break-health ] && fail "release $IMAGE_VERSION was built to fail its probe"
 
+# Match the role canaverald starts from its system state. An enrolled host
+# has no local store. A provisioned control replica may also be enrolled.
+core_healthy() {
+  state=/var/lib/canaveral-core
+  printf '%s' "$core" | grep -q '"daemonRunning":true' || return 1
+  if [ -f "$state/node-enrolment.json" ] && [ ! -e "$state/replica-bootstrap.json" ]; then
+    printf '%s' "$core" | grep -q '"memberRunning":true' &&
+      printf '%s' "$core" | grep -q '"storePresent":false' &&
+      printf '%s' "$core" | grep -q '"raftRunning":null'
+  else
+    printf '%s' "$core" | grep -q '"storePresent":true' &&
+      printf '%s' "$core" | grep -q '"raftRunning":true' &&
+      ! printf '%s' "$core" | grep -q '"memberRunning":true'
+  fi
+}
+
 # An image that ships canaverald sets CANAVERAL_HEALTH_CORE=1 in a drop-in.
-# Its release passes only once the daemon and its state store are running.
 detail=
 if [ "${CANAVERAL_HEALTH_CORE:-0}" = 1 ]; then
   core_ok=
   for _ in $(seq 60); do
     core=$(systemd-run --quiet --wait --pipe --collect --uid=canaveral-core \
       /usr/lib/canaveral-core/canaverald --output json status --local --system 2>/dev/null) || core=
-    if printf '%s' "$core" | grep -q '"daemonRunning":true' &&
-       printf '%s' "$core" | grep -q '"raftRunning":true'; then
+    if core_healthy; then
       core_ok=1; break
     fi
     sleep 2
   done
-  [ -n "$core_ok" ] || fail "canaverald is not running"
+  [ -n "$core_ok" ] || fail "canaverald did not reach its installed role"
   detail=' with canaverald'
 fi
 
