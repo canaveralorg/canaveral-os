@@ -16,10 +16,5 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.22.3'
-      - name: Check shell syntax
-        run: |
-          for script in dev lab/*.sh mkosi.finalize mkosi.postinst mkosi.extra/usr/lib/canaveral-os/health; do
-            sh -n "$script"
-          done
-      - name: Validate image measurement and PR description fixtures
-        run: node --test tools/build/debian-os.test.mjs tools/ci/pr-description.test.mjs
+      - name: Check shell and JavaScript syntax
+        run: sh tools/ci/check-syntax.sh

@@ -10,6 +10,7 @@
 #   dev cli ARGS...     run the canaveral CLI against the local API
 #   dev sh CMD...       run a command in the container
 #   dev logs [N]        canaverald's journal
+#   dev check           check syntax and run local fixtures without a VM
 #   dev lab             create the lab VM, or update an existing one's packages
 #   dev vm [--with-core] build releases 1-3 and run the A/B scenario
 set -eu
@@ -35,6 +36,10 @@ lab_dev() { check_lab; in_lab sh /src/lab/dev.sh "$@"; }
 
 cmd=${1:-restart}; [ $# -eq 0 ] || shift
 case $cmd in
+check)
+  cd "$here"
+  sh tools/ci/check-syntax.sh
+  exec node --test tools/build/*.test.mjs tools/ci/*.test.mjs ;;
 restart|build|os|up|down|reset|status|cli|logs|image|sh|vm) lab_dev "$cmd" "$@" ;;
 lab)
   if limactl list -q 2>/dev/null | grep -qx "$lab"; then
