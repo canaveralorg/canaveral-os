@@ -964,6 +964,8 @@ test('native labs agree on the kernel, serial console, boot firmware and update 
     assert.deepEqual(args.slice(2, 7), ['qemu-system-' + cpu, '-machine', machine, '-accel', 'kvm']);
     assert.ok(args.includes('if=pflash,format=raw,readonly=on,file=/usr/share/' + firmware));
     assert.ok(args.includes('if=pflash,format=raw,file=' + join(work, 'nodes/trial/vars.fd')));
+    assert.equal(args[args.indexOf('-nic') + 1], 'user,model=virtio-net-pci');
+    assert.ok(!args.includes('-netdev'));
     assert.deepEqual(readFileSync(join(work, 'mirror', root)), rootSlot());
     assert.deepEqual(readFileSync(join(work, 'mirror/canaveral_2.efi')), bootFile(arch === 'arm64' ? 0xaa64 : 0x8664));
     assert.ok(readFileSync(join(work, 'mirror/SHA256SUMS'), 'utf8').includes(root));
@@ -972,6 +974,61 @@ test('native labs agree on the kernel, serial console, boot firmware and update 
   const unknown = run('other', join(src, 'lab/build.sh'), '2');
   assert.equal(unknown.status, 2, unknown.stderr);
   assert.equal(readFileSync(old, 'utf8'), 'stored release');
+});
+
+test('the two disk guests share only a private socket and keep distinct adapters across starts', t => {
+  const { dir, write } = fixture(t);
+  const lib = fileURLToPath(new URL('../../lab/lib.sh', import.meta.url));
+  write('bin/uname', '#!/bin/sh\necho "$HOST_CPU"\n', 0o755);
+  for (const cpu of ['aarch64', 'x86_64']) {
+    write('bin/qemu-system-' + cpu, '#!/bin/sh\nprintf "%s\\n" "$@"\n', 0o755);
+    const work = join(dir, 'pair ' + cpu);
+    const start = node => spawnSync('sh', ['-ec', '. "$1"; node_start_peer "$2"', 'sh', lib, node], {
+      encoding: 'utf8', env: { PATH: join(dir, 'bin') + ':' + process.env.PATH,
+        HOST_CPU: cpu, CANAVERAL_OS_WORK: work },
+    });
+    for (const [node, server, mac] of [
+      ['control', 'on', '52:54:00:00:01:01'],
+      ['worker', 'off', '52:54:00:00:01:02'],
+    ]) {
+      const result = start(node);
+      assert.equal(result.status, 0, result.stderr);
+      const args = result.stdout.trim().split('\n');
+      assert.ok(args.includes('if=virtio,format=raw,file=' + join(work, 'nodes', node, 'disk.raw')));
+      assert.ok(args.includes('if=pflash,format=raw,file=' + join(work, 'nodes', node, 'vars.fd')));
+      assert.deepEqual(args.filter(a => ['-net', '-nic', '-netdev', '-device'].includes(a)), ['-netdev', '-device']);
+      assert.equal(args[args.indexOf('-netdev') + 1],
+        'stream,id=lan,server=' + server + ',addr.type=unix,addr.path=' + join(work, 'link.sock'));
+      assert.equal(args[args.indexOf('-device') + 1], 'virtio-net-pci,netdev=lan,mac=' + mac);
+      assert.equal(start(node).stdout, result.stdout);
+    }
+    const other = start('trial');
+    assert.notEqual(other.status, 0);
+    assert.equal(other.stdout, '');
+  }
+});
+
+test('a guest needs an active network and the expected lease from its peer', t => {
+  const { dir, write } = fixture(t);
+  const source = readFileSync(new URL('../../lab/pair.sh', import.meta.url), 'utf8');
+  const client = source.match(/<<'CLIENT'.*\n([\s\S]+?)\nCLIENT\n/)[1]
+    .replaceAll('\n', ' ').replaceAll('/sys/class/net/', './').replaceAll('/run/systemd/netif/leases/', './');
+  write('eth0/ifindex', '3\n');
+  write('eth0/address', '52:54:00:00:01:02\n');
+  const lease = 'SERVER_ADDRESS=192.0.2.1\nADDRESS=192.0.2.2\nCLIENTID=01525400000102\n';
+  const check = (network = 0) => spawnSync('sh', ['-c',
+    'systemctl() { return ' + network + '; }; ' + client], { cwd: dir }).status;
+  assert.notEqual(check(), 0);
+  write('3', lease);
+  assert.equal(check(), 0);
+  assert.notEqual(check(3), 0);
+  for (const field of ['192.0.2.1', '192.0.2.2', '01525400000102']) {
+    write('3', lease.replace(field, field + '0'));
+    assert.notEqual(check(), 0, field);
+  }
+  write('3', lease);
+  write('eth0/address', '52:54:00:00:01:03\n');
+  assert.notEqual(check(), 0);
 });
 
 test('the A/B trial stages one stripped release daemon in all three images and keeps the plain baseline', t => {
