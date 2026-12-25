@@ -39,11 +39,28 @@ node_install() {
 # Boot node NAME under QEMU/KVM with the serial console on a Unix socket
 # (commands) and a log file (output).
 node_start() {
+  node_boot "$1" -nic user,model=virtio-net-pci
+}
+
+# One private Ethernet segment between two disk guests. Neither endpoint
+# gets QEMU user networking, a host interface or a forwarded port.
+node_start_peer() {
+  case $1 in
+    control) _server=on;  _mac=52:54:00:00:01:01 ;;
+    worker)  _server=off; _mac=52:54:00:00:01:02 ;;
+    *) echo "invalid peer: $1" >&2; return 1 ;;
+  esac
+  node_boot "$1" -netdev "stream,id=lan,server=$_server,addr.type=unix,addr.path=$work/link.sock" \
+    -device "virtio-net-pci,netdev=lan,mac=$_mac"
+}
+
+node_boot() {
   _d=$(node_dir "$1") || return 1
+  shift
   "$lab_qemu" -machine "$lab_machine" -accel kvm -cpu host -smp 2 -m 2048 \
     -drive "if=pflash,format=raw,readonly=on,file=$lab_code" \
     -drive if=pflash,format=raw,file="$_d/vars.fd" \
-    -drive "if=virtio,format=raw,file=$_d/disk.raw" -nic user,model=virtio-net-pci \
+    -drive "if=virtio,format=raw,file=$_d/disk.raw" "$@" \
     -chardev "socket,id=s0,path=$_d/serial.sock,server=on,wait=off,logfile=$_d/serial.log" \
     -serial chardev:s0 -display none -monitor none \
     -daemonize -pidfile "$_d/qemu.pid"
