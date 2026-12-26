@@ -70,15 +70,27 @@ fi
 mkdir -p "$work/tree/mkosi.finalize.d"
 install -m 0755 "$src/lab/check-core-programs.sh" "$work/tree/mkosi.finalize.d/40-check-core-programs"
 install -m 0755 "$src/lab/omit-root-kernel.sh" "$work/tree/mkosi.finalize.d/50-omit-kernel"
+set --
 if [ -n "$daemon" ]; then
-  # Stage only the daemon, its service account and the installer unit. The
-  # dev profile also installs debug tools and expects a host bind mount.
+  # Registry clients use the system CA bundle and the link's DNS servers.
+  # Keep the plain OS baseline independent of the daemon's dependencies.
+  set -- --package=ca-certificates --package=systemd-resolved
   # The unprivileged service needs to read its non-secret configuration.
   umask 022
   tree=$work/tree/mkosi.extra
   units=$tree/usr/lib/systemd/system
   mkdir -p "$tree/usr/lib/canaveral-core" "$tree/usr/lib/sysusers.d" \
-    "$tree/etc/canaveral-core" "$units/canaveral-health.service.d"
+    "$tree/etc/canaveral-core" "$units/canaveral-health.service.d" \
+    "$tree/usr/lib/systemd/resolved.conf.d" "$units/systemd-resolved.service.d"
+  # Read the dynamic resolver file on /run without a local DNS listener
+  # or public fallback servers on isolated links.
+  ln -s /run/systemd/resolve/resolv.conf "$tree/etc/resolv.conf"
+  printf '%s\n' '[Resolve]' 'FallbackDNS=' 'DNSStubListener=no' 'LLMNR=no' 'MulticastDNS=no' \
+    > "$tree/usr/lib/systemd/resolved.conf.d/10-canaveral.conf"
+  # On first boot the separate /var is empty. Let tmpfiles create /var/tmp
+  # before resolved enters its private mount namespace.
+  printf '%s\n' '[Unit]' 'After=systemd-tmpfiles-setup.service' \
+    > "$units/systemd-resolved.service.d/10-canaveral.conf"
   install -m 0755 "$daemon" "$tree/usr/lib/canaveral-core/canaverald"
   install -m 0644 "$unit" "$units/canaveral-core.service"
   install -m 0644 "$src/mkosi.profiles/dev/mkosi.extra/usr/lib/sysusers.d/canaveral-core.conf" \
@@ -88,12 +100,11 @@ if [ -n "$daemon" ]; then
   printf '%s\n' '[Unit]' 'Wants=canaveral-core.service' 'After=canaveral-core.service' \
     '[Service]' 'Environment=CANAVERAL_HEALTH_CORE=1' > "$units/canaveral-health.service.d/core.conf"
 fi
-set --
 if [ "$broken" = 1 ]; then
   # A deliberately bad release: identical except that its health probe fails.
   mkdir -p "$work/broken/usr/lib/canaveral-os"
   : > "$work/broken/usr/lib/canaveral-os/break-health"
-  set -- --extra-tree="$work/broken"
+  set -- "$@" --extra-tree="$work/broken"
 fi
 cd "$work/tree"
 mkosi --architecture="$lab_arch" --image-version="$version" \

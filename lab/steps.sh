@@ -47,6 +47,20 @@ boot_console() {
     sleep 3
   done
 }
+# Check what the installed daemon can read without contacting a registry.
+# User networking supplies QEMU's DNS proxy. The pair has no DNS server.
+check_registry_inputs() {
+  [ -n "${CANAVERAL_OS_DAEMON:-}" ] || return 0
+  case $1 in
+    user) dns='grep -Fxq "nameserver 10.0.2.3" /etc/resolv.conf' ;;
+    private) dns='[ "$(grep -c "^[[:space:]]*nameserver[[:space:]]" /etc/resolv.conf)" = 0 ]' ;;
+    *) die "unknown registry network: $1" ;;
+  esac
+  ca='grep -Fxq -e "-----BEGIN CERTIFICATE-----" /etc/ssl/certs/ca-certificates.crt'
+  runner='systemd-run --quiet --wait --pipe --collect --uid=canaveral-core'
+  run "systemctl is-active --quiet systemd-resolved.service && $runner sh -ec '$ca && $dns'" ||
+    die "the installed daemon lacks the expected registry roots or DNS configuration on $1 networking"
+}
 # Wait until systemd-boot's entry for release VERSION is marked good. A busy
 # console can lose the message about it, so ask systemd.
 blessed() {

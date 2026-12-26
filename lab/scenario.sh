@@ -25,6 +25,7 @@ mirror_start
 check_lease() {
   run '(set -- /sys/class/net/e*; [ "$#" = 1 ] && id=$(cat "$1/ifindex") && mac=$(tr -d : <"$1/address") && [ "${#mac}" = 12 ] && grep -iqx "CLIENTID=01$mac" "/run/systemd/netif/leases/$id")' >/dev/null ||
     die "the DHCPv4 lease does not identify the lab Ethernet adapter"
+  check_registry_inputs user
 }
 
 step "1. install and boot release 1"

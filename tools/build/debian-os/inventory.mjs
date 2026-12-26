@@ -13,7 +13,9 @@ const packageReasons = new Map(Object.entries({
   udev: ['start', 'Device discovery and module autoloading'],
   kmod: ['start', 'Module loading for the boot disk and node hardware'],
   dbus: ['run', 'System bus for daemon and service-manager interactions'],
-  'ca-certificates': ['update', 'TLS trust roots for downloads'],
+  'ca-certificates': ['run', 'System TLS roots for registry and update downloads'],
+  openssl: ['build', 'Debian ca-certificates uses openssl to prepare the system CA store'],
+  'systemd-resolved': ['run', 'Publish link DNS servers for registry lookups on a read-only root'],
   'systemd-sysext': ['install-runtimes', 'Activates system extension images'],
 }));
 
