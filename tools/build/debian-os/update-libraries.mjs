@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 // objdump also accepts archives. Admit only complete ELF64 headers for
 // the measured platform before handing a file to a multi-format reader.
-function isTargetElf(path, machine) {
+export function isTargetElf(path, machine) {
   let fd;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);

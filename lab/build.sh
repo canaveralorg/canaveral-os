@@ -1,11 +1,13 @@
 #!/bin/sh
 # Build one Canaveral OS release inside the lab VM.
-# Usage: build.sh VERSION [--broken] [--measure | --policy FILE]
-# Output: ~/canaveral-os/releases/VERSION/
+# Usage: build.sh VERSION [--x86-64] [--broken] [--measure | --policy FILE]
+# Output: releases/VERSION/ in the work directory or its pair-x86-64 subdirectory.
 set -eu
 version=${1:-}
 case $version in ''|*[!A-Za-z0-9-]*) echo "invalid version: $version" >&2; exit 2 ;; esac
 shift
+target=
+if [ "${1:-}" = --x86-64 ]; then target=x86-64; shift; fi
 broken=${CANAVERAL_OS_BROKEN:-}
 if [ "${1:-}" = --broken ]; then broken=1; shift; fi
 measure=0
@@ -20,13 +22,14 @@ case $#:${1:-} in
       echo "Image policy is missing or unreadable: $policy" >&2
       exit 2
     fi ;;
-  *) echo "usage: build.sh VERSION [--broken] [--measure | --policy FILE]" >&2; exit 2 ;;
+  *) echo "usage: build.sh VERSION [--x86-64] [--broken] [--measure | --policy FILE]" >&2; exit 2 ;;
 esac
 src=${CANAVERAL_OS_SRC:-$(cd "$(dirname "$0")/.." && pwd -P)}
 [ -f "$src/mkosi.conf" ] || { echo "Canaveral OS source has no mkosi.conf: $src" >&2; exit 2; }
 src=$(cd "$src" && pwd -P)
 . "$src/lab/lib.sh"
 case $work in /?*) ;; *) echo "CANAVERAL_OS_WORK must be an absolute path" >&2; exit 2 ;; esac
+if [ "$target" = x86-64 ]; then x86_pair; fi
 if ! command -v node >/dev/null; then
   echo "Checking the split image requires Node.js on the builder" >&2
   exit 2
@@ -92,6 +95,16 @@ if [ -n "$daemon" ]; then
   printf '%s\n' '[Unit]' 'After=systemd-tmpfiles-setup.service' \
     > "$units/systemd-resolved.service.d/10-canaveral.conf"
   install -m 0755 "$daemon" "$tree/usr/lib/canaveral-core/canaverald"
+  # A cross-build can otherwise put the builder's ARM daemon on an x86 disk.
+  if [ "$target" = x86-64 ]; then
+    (cd "$src" && node --input-type=module -e '
+      import { isTargetElf } from "./tools/build/debian-os/update-libraries.mjs";
+      if (!isTargetElf(process.argv[1], 62)) process.exit(1); // EM_X86_64
+    ' "$tree/usr/lib/canaveral-core/canaverald") || {
+      echo "The x86-64 trial needs an x86-64 canaverald" >&2
+      exit 2
+    }
+  fi
   install -m 0644 "$unit" "$units/canaveral-core.service"
   install -m 0644 "$src/mkosi.profiles/dev/mkosi.extra/usr/lib/sysusers.d/canaveral-core.conf" \
     "$tree/usr/lib/sysusers.d/canaveral-core.conf"

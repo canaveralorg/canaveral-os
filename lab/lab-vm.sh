@@ -9,6 +9,7 @@ name=${CANAVERAL_OS_LAB:-canaveral-os-lab}
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 
 provision() {
+  # mkosi runs target package scripts before QEMU boots the finished disk.
   limactl shell "$name" -- sudo sh -c '
     set -eu
     export DEBIAN_FRONTEND=noninteractive
@@ -18,7 +19,7 @@ provision() {
       dosfstools mtools erofs-utils kmod busybox-static socat rsync \
       systemd-container curl jq nodejs zstd build-essential ca-certificates \
       file wget cpio unzip bc git patch perl gawk libssl-dev \
-      python3 python3-pyelftools qemu-system-x86 ovmf >/dev/null
+      python3 python3-pyelftools qemu-user-binfmt qemu-system-x86 ovmf >/dev/null
     usermod -aG kvm "$SUDO_USER"'
   # Restart if the kvm group does not apply to the lab user's sessions yet.
   if ! limactl shell "$name" -- test -w /dev/kvm; then

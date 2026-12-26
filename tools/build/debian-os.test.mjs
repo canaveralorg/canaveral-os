@@ -599,7 +599,7 @@ const runInventoryHook = [
   'fi',
 ];
 
-function checkedBuildFixture(t, { nativeZstd = true } = {}) {
+function checkedBuildFixture(t, { nativeZstd = true, withDaemon = false } = {}) {
   const { dir, write } = fixture(t);
   const src = fileURLToPath(new URL('../../', import.meta.url));
   const work = join(dir, 'lab work');
@@ -621,6 +621,7 @@ function checkedBuildFixture(t, { nativeZstd = true } = {}) {
     `--require="${write('node20.cjs', 'require("node:zlib").zstdDecompressSync = undefined;\n')}"`;
   const run = (cpu, ...args) => spawnSync('sh', [join(src, 'lab/build.sh'), '2', ...args], {
     encoding: 'utf8', cwd: dir, env: { PATH: join(dir, 'bin') + ':' + process.env.PATH,
+      ...(withDaemon && { CANAVERAL_CORE_SRC: dir, CANAVERAL_OS_DAEMON: join(dir, 'canaverald') }),
       NODE_OPTIONS: nodeOptions, HOST_CPU: cpu, FIXTURE: dir, CANAVERAL_OS_SRC: src, CANAVERAL_OS_WORK: work },
   });
   const report = () => JSON.parse(readFileSync(join(output, 'measurement.json'), 'utf8'));
@@ -712,6 +713,52 @@ test('a checked build replaces the lab release only after its split images pass'
   assert.equal(existsSync(join(output, 'inventory.json')), false);
   assert.equal(existsSync(join(output, 'measurement.json')), false);
   assert.deepEqual(readdirSync(join(work, 'releases')), ['2']);
+});
+
+test('the lab provisions both foreign package execution and x86-64 guest boot', t => {
+  const { dir, write } = fixture(t);
+  const script = fileURLToPath(new URL('../../lab/lab-vm.sh', import.meta.url));
+  // Capture the provisioning command without running it or touching a VM.
+  write('bin/limactl', '#!/bin/sh\nif [ "$4" = sudo ]; then printf "%s\\n" "$7"; fi\n', 0o755);
+  symlinkSync('/usr/bin/dirname', join(dir, 'bin/dirname'));
+  const result = spawnSync('/bin/sh', [script, 'provision'], {
+    encoding: 'utf8', env: { PATH: join(dir, 'bin') },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const install = result.stdout.replaceAll('\\\n', ' ').match(/apt-get install ([^>\n]+)/);
+  assert.ok(install);
+  const packages = install[1].split(/\s+/);
+  for (const name of ['qemu-user-binfmt', 'qemu-system-x86', 'ovmf']) {
+    assert.ok(packages.includes(name), 'missing lab package ' + name);
+  }
+});
+
+test('the x86-64 pair refuses an ARM boot file or daemon and preserves both previous releases', t => {
+  const { work, write, initrd, run, check } = checkedBuildFixture(t, { withDaemon: true });
+  const native = write('lab work/releases/2/native', 'unchanged');
+  write('src/apps/daemon/install/fixtures/canaveral-core.service', '[Service]\n');
+  const elf = Buffer.alloc(64);
+  elf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  elf.writeUInt16LE(3, 16);
+  elf.writeUInt16LE(62, 18);
+  write('canaverald', elf, 0o755);
+  write('boot.efi', bootFile(0x8664, initrd));
+  check('aarch64', '--x86-64', '--measure');
+  const release = join(work, 'pair-x86-64/releases/2');
+  assert.equal(JSON.parse(readFileSync(join(release, 'measurement.json'), 'utf8')).architecture, 'amd64');
+  const previous = write('lab work/pair-x86-64/releases/2/previous', 'accepted');
+  write('boot.efi', bootFile(0xaa64, initrd));
+  const wrongBoot = run('aarch64', '--x86-64', '--measure');
+  assert.equal(wrongBoot.status, 1);
+  assert.match(wrongBoot.stderr, /architecture does not match/);
+  write('boot.efi', bootFile(0x8664, initrd));
+  elf.writeUInt16LE(183, 18);
+  write('canaverald', elf);
+  const wrongDaemon = run('aarch64', '--x86-64', '--measure');
+  assert.equal(wrongDaemon.status, 2);
+  assert.match(wrongDaemon.stderr, /needs an x86-64 canaverald/);
+  assert.equal(readFileSync(previous, 'utf8'), 'accepted');
+  assert.equal(readFileSync(native, 'utf8'), 'unchanged');
 });
 
 test('OS lab publishes both slot artifacts even beside a stale memory image', t => {
@@ -987,12 +1034,15 @@ test('the two disk guests share only a private socket and keep distinct adapters
   const { dir, write } = fixture(t);
   const lib = fileURLToPath(new URL('../../lab/lib.sh', import.meta.url));
   write('bin/uname', '#!/bin/sh\necho "$HOST_CPU"\n', 0o755);
-  for (const cpu of ['aarch64', 'x86_64']) {
-    write('bin/qemu-system-' + cpu, '#!/bin/sh\nprintf "%s\\n" "$@"\n', 0o755);
-    const work = join(dir, 'pair ' + cpu);
-    const start = node => spawnSync('sh', ['-ec', '. "$1"; node_start_peer "$2"', 'sh', lib, node], {
+  for (const [cpu, targeted] of [['aarch64', false], ['x86_64', false], ['aarch64', true], ['x86_64', true]]) {
+    const guest = targeted ? 'x86_64' : cpu;
+    write('bin/qemu-system-' + guest, '#!/bin/sh\nprintf "%s\\n" "$0" "$@"\n', 0o755);
+    const base = join(dir, 'pair ' + cpu);
+    const work = targeted ? join(base, 'pair-x86-64') : base;
+    const start = node => spawnSync('sh', ['-ec',
+      '. "$1"; if [ "$3" = yes ]; then x86_pair; fi; node_start_peer "$2"', 'sh', lib, node, targeted ? 'yes' : 'no'], {
       encoding: 'utf8', env: { PATH: join(dir, 'bin') + ':' + process.env.PATH,
-        HOST_CPU: cpu, CANAVERAL_OS_WORK: work },
+        HOST_CPU: cpu, CANAVERAL_OS_WORK: base },
     });
     for (const [node, server, mac] of [
       ['control', 'on', '52:54:00:00:01:01'],
@@ -1001,6 +1051,10 @@ test('the two disk guests share only a private socket and keep distinct adapters
       const result = start(node);
       assert.equal(result.status, 0, result.stderr);
       const args = result.stdout.trim().split('\n');
+      assert.equal(args[0], join(dir, 'bin/qemu-system-' + guest));
+      assert.equal(args[args.indexOf('-accel') + 1], guest === cpu ? 'kvm' : 'tcg,thread=multi');
+      assert.equal(args[args.indexOf('-cpu') + 1], guest === cpu ? 'host' : 'max');
+      assert.equal(args[args.indexOf('-machine') + 1], guest === 'x86_64' ? 'q35' : 'virt');
       assert.ok(args.includes('if=virtio,format=raw,file=' + join(work, 'nodes', node, 'disk.raw')));
       assert.ok(args.includes('if=pflash,format=raw,file=' + join(work, 'nodes', node, 'vars.fd')));
       assert.deepEqual(args.filter(a => ['-net', '-nic', '-netdev', '-device'].includes(a)), ['-netdev', '-device']);
@@ -1013,6 +1067,27 @@ test('the two disk guests share only a private socket and keep distinct adapters
     assert.notEqual(other.status, 0);
     assert.equal(other.stdout, '');
   }
+});
+
+test('the x86-64 pair refuses a native release override, redirected output and extra flags', t => {
+  const { dir, write } = fixture(t);
+  const trial = fileURLToPath(new URL('../../lab/pair.sh', import.meta.url));
+  const base = { PATH: process.env.PATH, CANAVERAL_OS_WORK: dir };
+  const run = (env, ...args) => spawnSync('sh', [trial, '--x86-64', ...args],
+    { cwd: dir, env: { ...base, ...env }, encoding: 'utf8' });
+  assert.equal(run({}, '--extra').status, 2);
+  assert.equal(run({ CANAVERAL_OS_RELEASES: join(dir, 'releases') }).status, 2);
+  const original = write('releases/1/native', 'unchanged');
+  for (const component of ['', 'releases', 'tree', 'cache', 'broken']) {
+    const link = join(dir, 'pair-x86-64', component);
+    mkdirSync(dirname(link), { recursive: true });
+    symlinkSync(join(dir, 'releases'), link);
+    const result = run({});
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /requires its own release directory/);
+    rmSync(link);
+  }
+  assert.equal(readFileSync(original, 'utf8'), 'unchanged');
 });
 
 test('a guest needs an active network and the expected lease from its peer', t => {

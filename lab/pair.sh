@@ -1,9 +1,16 @@
 #!/bin/sh
-# Run with sh lab/pair.sh after building release 1. This checks boot and
-# the private link only. The guests are not enrolled into a cluster.
+# Run after building release 1. For the x86-64 trial on an arm64 builder:
+#   sh lab/build.sh 1 --x86-64 --measure
+#   sh lab/pair.sh --x86-64
+# This checks boot and the private link only. The guests are not enrolled.
 set -eu
 . "$(dirname "$0")/lib.sh"
 . "$(dirname "$0")/steps.sh"
+case $#:${1:-} in
+  0:) ;;
+  1:--x86-64) x86_pair ;;
+  *) echo "usage: pair.sh [--x86-64]" >&2; exit 2 ;;
+esac
 
 # Keep both copies and the socket separate from the update lab and any
 # other invocation. Never reuse an earlier disk, lease or serial log.
