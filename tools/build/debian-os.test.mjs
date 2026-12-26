@@ -715,6 +715,24 @@ test('a checked build replaces the lab release only after its split images pass'
   assert.deepEqual(readdirSync(join(work, 'releases')), ['2']);
 });
 
+test('the lab provisions both foreign package execution and x86-64 guest boot', t => {
+  const { dir, write } = fixture(t);
+  const script = fileURLToPath(new URL('../../lab/lab-vm.sh', import.meta.url));
+  // Capture the provisioning command without running it or touching a VM.
+  write('bin/limactl', '#!/bin/sh\nif [ "$4" = sudo ]; then printf "%s\\n" "$7"; fi\n', 0o755);
+  symlinkSync('/usr/bin/dirname', join(dir, 'bin/dirname'));
+  const result = spawnSync('/bin/sh', [script, 'provision'], {
+    encoding: 'utf8', env: { PATH: join(dir, 'bin') },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const install = result.stdout.replaceAll('\\\n', ' ').match(/apt-get install ([^>\n]+)/);
+  assert.ok(install);
+  const packages = install[1].split(/\s+/);
+  for (const name of ['qemu-user-binfmt', 'qemu-system-x86', 'ovmf']) {
+    assert.ok(packages.includes(name), 'missing lab package ' + name);
+  }
+});
+
 test('the x86-64 pair refuses an ARM boot file or daemon and preserves both previous releases', t => {
   const { work, write, initrd, run, check } = checkedBuildFixture(t, { withDaemon: true });
   const native = write('lab work/releases/2/native', 'unchanged');
