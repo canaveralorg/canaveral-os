@@ -883,6 +883,11 @@ test('ordinary disk builds refuse bundled runtimes before replacing a good relea
   assert.equal(clean.status, 0, clean.stderr);
   assert.equal(existsSync(previous), false);
   assert.equal(readFileSync(updater, 'utf8'), 'updater');
+  const definition = readFileSync(join(work, 'tree/mkosi.repart/10-root-a.conf'), 'utf8');
+  const excluded = [...definition.matchAll(/^ExcludeFilesTarget=(\S+)$/gm)].map(match => match[1]);
+  const omitted = path => excluded.some(dir => (path + '/').startsWith(dir.replace(/\/$/, '') + '/'));
+  assert.ok(omitted('/usr/share/lintian/overrides/base-files'));
+  assert.ok(!omitted('/usr/share/doc/containerd/copyright'));
 });
 
 test('only the single staged kernel is omitted from the root slot', t => {
