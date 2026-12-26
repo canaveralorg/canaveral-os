@@ -43,6 +43,7 @@ networkctl reload; networkctl reconfigure "${1##*/}")
 SERVER
 boot_probe 1 0
 run 'systemctl is-active systemd-networkd-wait-online.service' || die "first guest network failed"
+check_registry_inputs private
 
 check_worker() {
   booted 1 0
@@ -54,6 +55,7 @@ grep -Fx "SERVER_ADDRESS=192.0.2.1" "$lease";
 grep -Fx "ADDRESS=192.0.2.2" "$lease";
 grep -Fix "CLIENTID=01525400000102" "$lease")
 CLIENT
+  check_registry_inputs private
 }
 
 step "2. check the installed DHCP client"

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -87,6 +87,7 @@ function packageRecord(name, status = 'install ok installed') {
 test('inventories installed Debian packages, built-ins, packs, firmware and module dependencies', t => {
   const { dir, write } = fixture(t);
   write('var/lib/dpkg/status', [packageRecord('systemd'), packageRecord('systemd-container'),
+    packageRecord('ca-certificates'), packageRecord('openssl'), packageRecord('systemd-resolved'),
     packageRecord('containerd'), packageRecord('linux-image-6.12.63+deb13-arm64'),
     packageRecord('initramfs-tools'), packageRecord('apt'), packageRecord('unknown-package'),
     packageRecord('removed-package', 'deinstall ok config-files')].join('\n\n'));
@@ -106,6 +107,7 @@ test('inventories installed Debian packages, built-ins, packs, firmware and modu
   const inventory = readInventory(dir);
   assert.deepEqual(Object.fromEntries(inventory.packages.map(({ name, need }) => [name, need])), {
     systemd: 'start', 'systemd-container': 'update', containerd: 'remove',
+    'ca-certificates': 'run', openssl: 'build', 'systemd-resolved': 'run',
     'linux-image-6.12.63+deb13-arm64': 'start', 'initramfs-tools': 'build', apt: 'remove', 'unknown-package': 'review',
   });
   assert.match(inventory.packages.find(pkg => pkg.name === 'systemd-container').reason, /systemd-sysupdate/);
@@ -881,6 +883,11 @@ test('ordinary disk builds refuse bundled runtimes before replacing a good relea
   assert.equal(clean.status, 0, clean.stderr);
   assert.equal(existsSync(previous), false);
   assert.equal(readFileSync(updater, 'utf8'), 'updater');
+  const definition = readFileSync(join(work, 'tree/mkosi.repart/10-root-a.conf'), 'utf8');
+  const excluded = [...definition.matchAll(/^ExcludeFilesTarget=(\S+)$/gm)].map(match => match[1]);
+  const omitted = path => excluded.some(dir => (path + '/').startsWith(dir.replace(/\/$/, '') + '/'));
+  assert.ok(omitted('/usr/share/lintian/overrides/base-files'));
+  assert.ok(!omitted('/usr/share/doc/containerd/copyright'));
 });
 
 test('only the single staged kernel is omitted from the root slot', t => {
@@ -1061,6 +1068,7 @@ test('the A/B trial stages one stripped release daemon in all three images and k
     'for arg do case "$arg" in --extra-tree=*)',
     '  test -f "${arg#*=}/usr/lib/canaveral-os/break-health"; touch "$out/broken" ;; esac; done',
     'cp -R mkosi.extra "$out/staged"',
+    'printf "%s\\n" "$@" > "$out/args"',
   );
   write('os source/lab/scenario.sh', 'echo "trial $CANAVERAL_OS_WORK ${CANAVERAL_OS_DAEMON:-plain}"\n');
   const run = (...args) => spawnSync('sh', [fileURLToPath(new URL('../../lab/dev.sh', import.meta.url)), 'vm', ...args], {
@@ -1081,6 +1089,18 @@ test('the A/B trial stages one stripped release daemon in all three images and k
     const tree = join(release, 'staged');
     const daemon = 'usr/lib/canaveral-core/canaverald';
     const units = 'usr/lib/systemd/system';
+    const packages = dir => readFileSync(join(dir, 'args'), 'utf8').split('\n')
+      .filter(arg => arg.startsWith('--package='));
+    assert.deepEqual(packages(dirname(baseline)), []);
+    assert.deepEqual(packages(release), ['--package=ca-certificates', '--package=systemd-resolved']);
+    assert.equal(readlinkSync(join(tree, 'etc/resolv.conf')), '/run/systemd/resolve/resolv.conf');
+    assert.match(readFileSync(join(tree, units, 'systemd-resolved.service.d/10-canaveral.conf'), 'utf8'),
+      /^After=systemd-tmpfiles-setup.service$/m);
+    const resolver = readFileSync(join(tree, 'usr/lib/systemd/resolved.conf.d/10-canaveral.conf'), 'utf8');
+    assert.match(resolver, /^FallbackDNS=$/m);
+    for (const setting of ['DNSStubListener', 'LLMNR', 'MulticastDNS']) {
+      assert.match(resolver, new RegExp('^' + setting + '=no$', 'm'));
+    }
     assert.equal(existsSync(join(baseline, daemon)), false);
     assert.equal(existsSync(join(baseline, units, 'canaveral-health.service.d/core.conf')), false);
     assert.equal(existsSync(join(release, 'broken')), version === '3');
@@ -1110,6 +1130,37 @@ test('the daemon trial cannot pass on a plain OS success after install, update o
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split('\n'), ['canaveral-health: OK release 1',
     ...[1, 2, 2].map(n => 'canaveral-health: OK release ' + n + ' with canaverald')]);
+});
+
+test('daemon boots need a readable CA bundle and DNS appropriate to the lab link', t => {
+  const { dir, write } = fixture(t);
+  const steps = readFileSync(new URL('../../lab/steps.sh', import.meta.url), 'utf8')
+    .replaceAll('/etc/ssl/certs/ca-certificates.crt', './bundle').replaceAll('/etc/resolv.conf', './dns');
+  write('steps', steps);
+  write('systemctl', '#!/bin/sh\ntest "$*" = "is-active --quiet systemd-resolved.service" && test -f active\n', 0o755);
+  write('systemd-run', [
+    '#!/bin/sh', 'set -eu', 'test "$5" = "--uid=canaveral-core"', 'shift 5', 'exec "$@"',
+  ].join('\n'), 0o755);
+  const check = (network, daemon = 'installed') => spawnSync('sh', ['-ec',
+    '. ./steps; run() { sh -ec "$1"; }; check_registry_inputs "$1"', 'sh', network],
+  { cwd: dir, env: { PATH: dir + ':' + process.env.PATH, CANAVERAL_OS_DAEMON: daemon } }).status;
+  assert.equal(check('user', ''), 0);
+  write('dns', 'nameserver 10.0.2.3\n');
+  write('bundle', '-----BEGIN CERTIFICATE-----\n');
+  assert.notEqual(check('user'), 0);
+  write('active');
+  assert.equal(check('user'), 0);
+  assert.notEqual(check('private'), 0);
+  write('dns', '  nameserver\t192.0.2.1\n');
+  assert.notEqual(check('private'), 0);
+  write('dns', '# no DNS servers\n');
+  assert.equal(check('private'), 0);
+  assert.notEqual(check('user'), 0);
+  rmSync(join(dir, 'dns'));
+  assert.notEqual(check('private'), 0);
+  write('dns', 'nameserver 10.0.2.3\n');
+  write('bundle', '');
+  assert.notEqual(check('user'), 0);
 });
 
 test('default Ethernet DHCPv4 identity survives a transient machine ID', () => {
