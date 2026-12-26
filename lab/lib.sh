@@ -8,6 +8,15 @@ releases=${CANAVERAL_OS_RELEASES:-$work/releases}
 
 # KVM runs a native guest. mkosi and repart use the systemd architecture
 # names, also expanded by sysupdate's %a on the installed guest.
+lab_accel=kvm
+lab_cpu=host
+x86_guest() {
+  lab_arch=x86-64
+  lab_qemu=qemu-system-x86_64
+  lab_machine=q35
+  lab_code=/usr/share/OVMF/OVMF_CODE_4M.fd
+  lab_vars=/usr/share/OVMF/OVMF_VARS_4M.fd
+}
 case $(uname -m) in
   aarch64|arm64)
     lab_arch=arm64
@@ -16,15 +25,27 @@ case $(uname -m) in
     lab_code=/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd
     lab_vars=/usr/share/AAVMF/AAVMF_VARS.fd
     ;;
-  x86_64)
-    lab_arch=x86-64
-    lab_qemu=qemu-system-x86_64
-    lab_machine=q35
-    lab_code=/usr/share/OVMF/OVMF_CODE_4M.fd
-    lab_vars=/usr/share/OVMF/OVMF_VARS_4M.fd
-    ;;
+  x86_64) x86_guest ;;
   *) echo "The OS lab needs an arm64 or x86-64 host" >&2; exit 2 ;;
 esac
+
+# Keep the targeted build, caches and trial disks separate from the
+# native A/B scenario, even when both trials run on an x86-64 builder.
+x86_pair() {
+  case $work in /?*) ;; *) echo "CANAVERAL_OS_WORK must be an absolute path" >&2; exit 2 ;; esac
+  work=$work/pair-x86-64
+  if [ -n "${CANAVERAL_OS_RELEASES:-}" ] || [ -L "$work" ] || [ -L "$work/releases" ] ||
+      [ -L "$work/tree" ] || [ -L "$work/cache" ] || [ -L "$work/broken" ]; then
+    echo "The x86-64 pair requires its own release directory under CANAVERAL_OS_WORK" >&2
+    exit 2
+  fi
+  releases=$work/releases
+  if [ "$lab_arch" = arm64 ]; then
+    x86_guest
+    lab_accel=tcg,thread=multi
+    lab_cpu=max
+  fi
+}
 
 valid_name() { case $1 in ''|*[!A-Za-z0-9-]*) return 1 ;; esac; }
 node_dir() { valid_name "$1" || { echo "invalid node name: $1" >&2; return 1; }; echo "$work/nodes/$1"; }
@@ -36,7 +57,7 @@ node_install() {
   cp "$lab_vars" "$_d/vars.fd"
 }
 
-# Boot node NAME under QEMU/KVM with the serial console on a Unix socket
+# Boot node NAME under QEMU with the serial console on a Unix socket
 # (commands) and a log file (output).
 node_start() {
   node_boot "$1" -nic user,model=virtio-net-pci
@@ -57,7 +78,7 @@ node_start_peer() {
 node_boot() {
   _d=$(node_dir "$1") || return 1
   shift
-  "$lab_qemu" -machine "$lab_machine" -accel kvm -cpu host -smp 2 -m 2048 \
+  "$lab_qemu" -machine "$lab_machine" -accel "$lab_accel" -cpu "$lab_cpu" -smp 2 -m 2048 \
     -drive "if=pflash,format=raw,readonly=on,file=$lab_code" \
     -drive if=pflash,format=raw,file="$_d/vars.fd" \
     -drive "if=virtio,format=raw,file=$_d/disk.raw" "$@" \
